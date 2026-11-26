@@ -2,7 +2,7 @@
 
 This directory contains the V2 Terraform configuration: worker networking/compute plus the control-plane state layer (7 DynamoDB tables, KMS checkpoint key, hardened S3 checkpoint bucket). Static guards live in `tests/test_infra_tf.py` (no `terraform` binary needed in CI).
 
-> **Status: never applied.** Per `docs/IMPLEMENTATION_STATUS.md` this layout is code-complete but `terraform apply` has never run. Do not treat outputs below as provisioned until Track A2 lands.
+> **Status: never applied.** Do not treat outputs below as provisioned. Live deployment belongs to the final acceptance gate in the [MVP roadmap](../../docs/mvp-and-product-roadmap.md).
 
 ## Prerequisites
 
@@ -11,7 +11,7 @@ This directory contains the V2 Terraform configuration: worker networking/comput
 3. **EC2 Key Pair** created in every candidate region (one key name shared across regions)
 4. **Your public IP address** (orchestrator SSH ingress, CPR → worker channel)
 
-## Quick Start (Track A2, aligned with `docs/e2e-v2.md`)
+## Quick Start (for the final live acceptance gate; see `docs/mvp-and-product-roadmap.md`)
 
 1. **Copy the example variables file:**
    ```bash
@@ -21,11 +21,11 @@ This directory contains the V2 Terraform configuration: worker networking/comput
 2. **Edit `terraform.tfvars` with your values:**
    ```hcl
    target_region = "us-east-1"
-   ami_id        = "ami-0c7217cdde317cfec"  # Baked worker AMI, per region (Track A4)!
+   ami_id        = "ami-0c7217cdde317cfec"  # Qualified baked worker AMI for this region
    ssh_key_name  = "my-aws-keypair"
    my_ip         = "1.2.3.4/32"             # Orchestrator public IP
    environment   = "dev"                    # dev | staging | prod
-   # kms_key_arn filled from outputs after first apply (Track A5)
+   # kms_key_arn filled from outputs after first apply
    ```
 
 3. **Initialize, review, apply (dev account first):**
@@ -36,8 +36,8 @@ This directory contains the V2 Terraform configuration: worker networking/comput
    terraform apply
    ```
 
-4. **Wire the outputs back into the control plane** (`docs/e2e-v2.md` §AWS E2E):
-   - `checkpoint_kms_key_arn` → `kms_key_arn` (scope the worker IAM policy, Track A5/A7)
+4. **Wire the outputs back into the control plane** after confirming the requirements in `docs/mvp-and-product-roadmap.md`:
+   - `checkpoint_kms_key_arn` → `kms_key_arn` (scope the worker IAM policy)
    - `dynamodb_registry_table` → registry table (managed here — do not hand-create)
    - Baked AMI IDs + security group IDs per region → `config/runtime.yaml`
 
@@ -70,7 +70,7 @@ This directory contains the V2 Terraform configuration: worker networking/comput
 - `max_spot_price` - Maximum Spot price USD/hour (default: "0.10")
 - `my_ip` - Orchestrator public IP in CIDR format (e.g., "1.2.3.4/32"). Required when `create_demo_worker` is true
 - `dynamodb_table_name` - Job registry table name (default: "spot_arbitrage_registry")
-- `kms_key_arn` - Checkpoint KMS key ARN; empty until first apply, then back-filled (Track A5)
+- `kms_key_arn` - Checkpoint KMS key ARN; empty until first apply, then back-filled
 - `environment` - dev | staging | prod (default: "prod")
 
 ### Optional
@@ -86,7 +86,7 @@ After `terraform apply`, you'll get (see `outputs.tf`):
 - `ssh_command` - Ready-to-use SSH command for the demo worker
 - `security_group_id` - Worker security group (→ `config/runtime.yaml`)
 - `iam_role_arn` - Worker instance role
-- `checkpoint_kms_key_arn` - KMS key ARN (→ `kms_key_arn`, Track A5)
+- `checkpoint_kms_key_arn` - KMS key ARN (→ `kms_key_arn`)
 - `dynamodb_registry_table` - Registry table name
 
 ## Finding AMI IDs
@@ -96,7 +96,7 @@ For Ubuntu 22.04 LTS AMIs by region:
 - Filter by: Ubuntu 22.04 LTS, amd64, hvm-ssd
 - Use the AMI ID for your target region
 
-Then bake per Track A4 (CRIU + pinned kernel + Python deps). During baking,
+Bake the qualified worker image with pinned CRIU, kernel and Python runtime. During baking,
 run `sudo python3 scripts/install_worker_control.py --allow-script <reviewed.py>`
 from a reviewed checkout. Repeat `--allow-script` for each approved workload.
 It prints the immutable control digest and refuses to overwrite an existing
@@ -113,11 +113,11 @@ verify those controls on the baked image before admitting a job.
 ## Security Notes
 
 - Security group only allows SSH from `my_ip` (CPR channel), paired to the CPR security group
-- IAM roles scope workers to checkpoint-bucket + KMS-decrypt (least-privilege per §11 lands in Track D1; roles are broad today)
+- IAM roles scope workers to checkpoint-bucket + KMS-decrypt; verify the deployed policy against the current least-privilege design before use
 - S3 checkpoint bucket: versioning + SSE-KMS (`checkpoint_key`) + incomplete-multipart abort + public-access block
-- DynamoDB state tables with point-in-time recovery drills scheduled (Track E2)
+- DynamoDB state tables; point-in-time recovery drills remain part of operational qualification
 - Spot instances can be terminated by AWS at any time
-- `EMU_TRUST_MODE` must be unset on the AWS path (Track D5); CI asserts the default
+- `EMU_TRUST_MODE` must be unset on the AWS path; CI asserts the default
 - Always use `terraform destroy` when done to avoid charges
 
 ## Troubleshooting
@@ -125,7 +125,7 @@ verify those controls on the baked image before admitting a job.
 ### "Invalid AMI ID"
 - Ensure AMI ID matches the target region
 - AMI IDs are region-specific
-- Prefer baked AMIs (Track A4) over stock Ubuntu images
+- Prefer the qualified baked AMI over a stock Ubuntu image
 
 ### "Key pair not found"
 - Create key pair in AWS Console: EC2 → Key Pairs → Create

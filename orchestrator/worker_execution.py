@@ -1,6 +1,5 @@
 """Explicit staging and activation primitives over authenticated worker transport."""
 
-import hashlib
 import json
 import re
 import shlex
@@ -29,9 +28,11 @@ class WorkerExecution:
         if self.guard:
             self.guard()
         contract = job["workload_contract"]
-        script = Path(contract["script"]).resolve()
-        if not script.is_file() or script.suffix != ".py":
-            raise ValueError("supported workload must be a staged Python script")
+        from orchestrator.admission import validate_script
+
+        script, script_digest = validate_script(
+            contract["script"], contract.get("script_digest", "")
+        )
         operation_id = job["launch_operation_id"]
         specification = {
             "operation_id": operation_id,
@@ -39,8 +40,7 @@ class WorkerExecution:
             "instance_id": job["instance_id"],
             "execution_epoch": job["execution_epoch"],
             "script": "workload.py",
-            "script_digest": "sha256:"
-            + hashlib.sha256(script.read_bytes()).hexdigest(),
+            "script_digest": script_digest,
             "arguments": contract.get("arguments", []),
             "environment": contract.get("environment", {}),
             "gpu": contract.get("resources", {}).get("gpu", False),
@@ -130,7 +130,31 @@ class WorkerExecution:
                         and int(report.get("execution_epoch", -1))
                         == state.expected_epoch
                         and int(report.get("pid", -1)) == int(state.target_pid)
+                        and report.get("process_start") == state.target_process_start
                         and observed >= started
+                    ):
+                        return
+                except (ValueError, TypeError, KeyError):
+                    pass
+            completion = transport.run_command(
+                f"cat {shlex.quote(self.workspace + '/completion.json')}", timeout=10
+            )
+            if completion.get("returncode") == 0:
+                from orchestrator.job_lifecycle import matches_execution
+
+                try:
+                    receipt = json.loads(completion["stdout"])
+                    identity = dict(
+                        job_id=state.plan.job_id,
+                        instance_id=state.target_instance_id,
+                        execution_epoch=state.expected_epoch,
+                        pid=state.target_pid,
+                        process_start=state.target_process_start,
+                    )
+                    if (
+                        matches_execution(receipt, identity)
+                        and receipt.get("schema") == "completion/v1"
+                        and receipt.get("state") in {"COMPLETED", "FAILED"}
                     ):
                         return
                 except (ValueError, TypeError, KeyError):

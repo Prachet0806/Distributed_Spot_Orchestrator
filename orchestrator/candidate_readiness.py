@@ -90,13 +90,14 @@ class StorageReadiness:
     ebs_attachable: bool = False
     snapshot_creation_verified: bool = False
     observed_at: datetime = field(default_factory=datetime.utcnow)
+    snapshot_not_required: bool = False
 
     def is_ready(self) -> bool:
         return all(
             [
                 self.checkpoint_bucket_accessible,
                 self.ebs_attachable,
-                self.snapshot_creation_verified,
+                self.snapshot_creation_verified or self.snapshot_not_required,
             ]
         )
 

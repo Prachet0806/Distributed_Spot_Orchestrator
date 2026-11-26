@@ -7,7 +7,7 @@ JOB_TRANSITIONS: dict[str, set[str]] = {
     # + pid); PENDING -> FAILED is admission/provisioning failure. Attr-only
     # staging (provisioned instance facts) rides transition(..., "PENDING")
     # same-state updates handled as a carve-out in the registries.
-    "PENDING": {"RUNNING", "FAILED"},
+    "PENDING": {"RUNNING", "COMPLETED", "FAILED"},
     "REGISTERED": {"READY", "FAILED"},
     "READY": {"RUNNING", "FAILED"},
     "RUNNING": {
@@ -33,7 +33,7 @@ JOB_TRANSITIONS: dict[str, set[str]] = {
         "RESTART_REQUIRED",
         "FAILED",
     },
-    "RECOVERY_REQUIRED": {"MIGRATING", "RESTART_REQUIRED", "FAILED"},
+    "RECOVERY_REQUIRED": {"RUNNING", "MIGRATING", "RESTART_REQUIRED", "FAILED"},
     "RESTART_REQUIRED": {"READY", "FAILED"},
     "COMPLETED": set(),
     "FAILED": set(),

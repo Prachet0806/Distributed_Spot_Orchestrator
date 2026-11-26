@@ -1,4 +1,4 @@
-"""Strict V2 registry for emulation. It does not load legacy JSON files."""
+"""Strict V2 registry for explicit local emulation."""
 
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -62,6 +62,13 @@ class MemoryRegistry:
             allowed = is_v2_transition_allowed("job", current, to_state)
             if current == to_state and (ownership_change or current == "PENDING"):
                 allowed = True
+            if (
+                current == to_state
+                and attrs
+                and expected_version is not None
+                and expected_epoch is not None
+            ):
+                allowed = True  # identity/version-bound telemetry or operator request
             if not allowed:
                 raise RuntimeError(f"Invalid state transition: {current} -> {to_state}")
             if expected_version is not None and expected_version != record["version"]:

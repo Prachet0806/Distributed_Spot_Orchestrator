@@ -18,7 +18,7 @@ from storage.pool_registry import definition_from_pool, validate_pool_definition
 def _contract(**kw):
     base = {
         "name": "risk-sim",
-        "script": "./monte_carlo.py",
+        "script": "worker/jobs/monte_carlo.py",
         "cpu": 4,
         "memory_mb": 16384,
         "regions": ("us-east-1",),
@@ -183,7 +183,7 @@ def test_spotctl_run_status_history_cost_v2(monkeypatch):
             "--job-id",
             "j1",
             "--script",
-            "./m.py",
+            "worker/jobs/monte_carlo.py",
             "--cpu",
             "4",
             "--memory",

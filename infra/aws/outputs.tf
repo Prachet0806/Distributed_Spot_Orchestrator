@@ -25,7 +25,7 @@ output "ssh_command" {
 
 output "security_group_id" {
   description = "ID of the security group"
-  value       = aws_security_group.spot_worker_sg.id
+  value       = var.create_demo_worker ? aws_security_group.spot_worker_sg[0].id : null
 }
 
 output "iam_role_arn" {

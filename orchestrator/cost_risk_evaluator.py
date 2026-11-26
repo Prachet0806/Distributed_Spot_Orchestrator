@@ -126,6 +126,10 @@ class CostRiskEvaluator:
         provisioning_cost: float = 0.0,
         restore_cost: float = 0.0,
         validation_cost: float = 0.0,
+        persist_duration_seconds: float = 0.0,
+        fencing_duration_seconds: float = 0.0,
+        activation_duration_seconds: float = 0.0,
+        finalization_duration_seconds: float = 0.0,
     ) -> CostAnalysis:
         remaining_hours = (
             workload_estimate.remaining_runtime_seconds / 3600
@@ -151,6 +155,12 @@ class CostRiskEvaluator:
             migration_overhead_hours += restore_duration_seconds / 3600
         if validation_duration_seconds:
             migration_overhead_hours += validation_duration_seconds / 3600
+        migration_overhead_hours += (
+            persist_duration_seconds
+            + fencing_duration_seconds
+            + activation_duration_seconds
+            + finalization_duration_seconds
+        ) / 3600
 
         migration_overhead_cost = migration_overhead_hours * current_price_per_hour
         expected_risk = candidate_compute * interruption_risk

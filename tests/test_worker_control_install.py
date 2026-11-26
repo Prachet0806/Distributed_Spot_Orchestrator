@@ -28,8 +28,8 @@ def test_installed_control_tree_is_pinned_and_write_once(tmp_path):
         "allowed_sha256"
     ] == ["sha256:" + hashlib.sha256(script.read_bytes()).hexdigest()]
     assert WRAPPER_PATH == "/opt/spot-worker-control/checkpoint/criu_wrapper.sh"
-    assert "--self-check" in control_userdata(0)
-    assert "bootstrap_worker_security.sh" in control_userdata(0)
+    assert "--self-check" in control_userdata(0, "us-east-1")
+    assert "bootstrap_worker_security.sh" in control_userdata(0, "us-east-1")
     with pytest.raises(FileExistsError):
         install_control(destination, require_root=False)
 

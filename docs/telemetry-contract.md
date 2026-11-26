@@ -1,8 +1,9 @@
 # Telemetry Contract — worker → control plane evidence (normative)
 
-**Status:** contract frozen; transport unwired (see `IMPLEMENTATION_STATUS.md` T1).
+**Status:** schema contract; transport implementation and evidence are tracked
+in the [remediation ledger](p1-p2-remediation.md) and [roadmap](mvp-and-product-roadmap.md).
 Workers emit evidence only. Emission never triggers decisions locally
-(autonomy prohibition, component-architecture §12.3).
+(autonomy prohibition; see `component-design/provisioning-and-worker-runtime.md`).
 
 ## T1. Heartbeat — worker liveness
 

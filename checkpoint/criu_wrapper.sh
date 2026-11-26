@@ -28,6 +28,12 @@ need_criu() {
     echo "criu binary not found" >&2
     return 3
   fi
+  # Ubuntu 22.04's 3.16.1 passes `criu check` but crashes restoring glibc
+  # restartable sequences. Only the pinned MVP build is supported.
+  if [ "$(criu --version)" != "Version: 4.2" ]; then
+    echo "unsupported CRIU build: bake the pinned 4.2 runtime and requalify the image" >&2
+    return 3
+  fi
 }
 
 run_with_timeout() {
@@ -51,18 +57,30 @@ case "$CMD" in
       exit 0
     fi
     mkdir -p "$DIR"
+    # Root checkpoint writes are outside workload RLIMIT_FSIZE. Refuse a dump
+    # without room for the resident image plus 1 GiB of operating headroom.
+    RSS_KB=$(awk '/^VmRSS:/ {print $2}' "/proc/$PID/status" 2>/dev/null)
+    FREE_KB=$(df -Pk "$DIR" | awk 'END {print $4}')
+    if ! [[ "$RSS_KB" =~ ^[0-9]+$ && "$FREE_KB" =~ ^[0-9]+$ ]] || \
+       [ "$FREE_KB" -lt "$((RSS_KB * 2 + 1048576))" ]; then
+      echo "insufficient disk headroom or missing source memory evidence" >&2
+      exit 3
+    fi
     if ! criu check --unprivileged >/dev/null 2>&1 && ! sudo -n criu check >/dev/null 2>&1; then
       echo "criu preflight failed for dump" >&2
       exit 3
     fi
     run_with_timeout "${CRIU_DUMP_TIMEOUT:-280}" \
-      criu dump -t "$PID" --images-dir "$DIR" --shell-job --leave-stopped "$@"
+      criu dump -t "$PID" --images-dir "$DIR" --shell-job --leave-stopped -v4 -o dump.log "$@"
     rc=$?
     [ $rc -eq 124 ] && exit 2
     [ $rc -eq 0 ] || exit 1
     mkdir -p "$DIR/appstate"
     : > "$DIR/appstate/ownership.tsv"
-    for FILE in workload.py workload.log progress.json execution.json launch.json; do
+    shopt -s nullglob
+    TEMP_FILES=("$WORKSPACE_ROOT"/.progress-*.tmp "$WORKSPACE_ROOT"/heartbeat.json.* "$WORKSPACE_ROOT"/READY.* "$WORKSPACE_ROOT"/completion.json.*)
+    for FILE in workload.py workload.log progress.json execution.json launch.json "${TEMP_FILES[@]##*/}"; do
+      [[ "$FILE" != */* ]] || FILE="${FILE##*/}"
       if [ -f "$WORKSPACE_ROOT/$FILE" ]; then
         cp --no-dereference --preserve=mode,ownership "$WORKSPACE_ROOT/$FILE" "$DIR/appstate/$FILE" || exit 3
         stat -c "$FILE %u %g %a" "$WORKSPACE_ROOT/$FILE" >> "$DIR/appstate/ownership.tsv" || exit 3
@@ -79,7 +97,10 @@ case "$CMD" in
     while read -r FILE FILE_UID FILE_GID FILE_MODE; do
       case "$FILE" in
         workload.py|workload.log|progress.json|execution.json|launch.json) ;;
-        *) echo "invalid appstate file" >&2; exit 4;;
+        *)
+          if ! [[ "$FILE" =~ ^(\.progress-[A-Za-z0-9_-]+\.tmp|(heartbeat\.json|READY|completion\.json)\.[A-Za-z0-9_-]+)$ ]]; then
+            echo "invalid appstate file" >&2; exit 4
+          fi;;
       esac
       case "$FILE_UID" in 0|1000|62000) ;; *) echo "invalid appstate UID" >&2; exit 4;; esac
       case "$FILE_GID" in 0|1000|62000) ;; *) echo "invalid appstate GID" >&2; exit 4;; esac
@@ -138,6 +159,7 @@ case "$CMD" in
     exit 1
     ;;
   preflight)
+    need_criu || { echo "passed=false"; exit 1; }
     {
       echo -n "criu_version="
       criu --version 2>/dev/null | head -n1 | awk '{print $NF}'

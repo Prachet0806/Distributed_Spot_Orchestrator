@@ -1,7 +1,18 @@
 """Root-owned worker control identity initialized from IMDSv2 at boot."""
 
 
-def control_userdata(admission_epoch: int) -> str:
+def control_userdata(
+    admission_epoch: int,
+    lease_region: str,
+    lease_table: str = "spot_arbitrage_control_plane_lease",
+) -> str:
+    import json
+    import re
+
+    if not re.fullmatch(r"[a-z]{2}(?:-[a-z]+)+-\d", lease_region or ""):
+        raise ValueError("control-plane lease region is required")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,255}", lease_table):
+        raise ValueError("invalid lease table")
     epoch = int(admission_epoch)
     if epoch < 0:
         raise ValueError("admission epoch must be nonnegative")
@@ -10,7 +21,7 @@ set -euo pipefail
 python3 -I /opt/spot-worker-control/control_entry.py --self-check
 command -v criu >/dev/null
 python3 -c 'import boto3, yaml, paramiko'
-criu check >/dev/null
+bash /opt/spot-worker-control/checkpoint/criu_wrapper.sh preflight >/dev/null
 bash /opt/spot-worker-control/scripts/bootstrap_worker_security.sh
 python3 - <<'PY'
 import json
@@ -27,8 +38,8 @@ instance_id, region = document["instanceId"], document["region"]
 if not instance_id.startswith("i-") or not region:
     raise SystemExit("invalid instance identity document")
 identity = {{"provider": "aws", "instance_id": instance_id,
-    "admission_epoch": {epoch}, "lease_region": region,
-    "lease_table": "spot_arbitrage_control_plane_lease"}}
+    "admission_epoch": {epoch}, "lease_region": {json.dumps(lease_region)},
+    "lease_table": {json.dumps(lease_table)}}}
 directory = Path("/var/lib/spot-worker")
 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 os.chmod(directory, 0o700)

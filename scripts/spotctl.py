@@ -17,6 +17,7 @@ this UX.
 
 import argparse
 import sys
+import json
 
 sys.path.insert(0, ".")
 
@@ -76,6 +77,10 @@ def cmd_run(args):
         regions=tuple(regions),
         workload_type=args.workload_type,
         max_recovery_time_s=args.max_recovery_time,
+        runtime_artifact_digest=getattr(args, "runtime_digest", ""),
+        python_version=getattr(args, "python_version", ""),
+        criu_version=getattr(args, "criu_version", ""),
+        kernel_version=getattr(args, "kernel_version", ""),
     )
     manager = JobAdmissionManager(default_regions=[args.region] if args.region else [])
     result = manager.admit(contract, reg, job_id=args.job_id)
@@ -159,7 +164,7 @@ def cmd_cost(args):
 def cmd_runtime_publish(args):
     """Register a runtime artifact digest with pool definitions (Phase B).
 
-    AMI baking itself stays out-of-band for v1: --ami mappings record
+    AMI baking itself stays out-of-band for the current MVP: --ami mappings record
     which image carries the digest per region. Drift becomes a
     deterministic compatibility failure (_check_runtime digest mismatch),
     never a migration-time surprise.
@@ -180,6 +185,21 @@ def cmd_runtime_publish(args):
     if not regions:
         raise SystemExit("--regions is required")
     defs = load_definitions_file(args.pools_file)
+    from orchestrator.admission import validate_script
+
+    allowed = [validate_script(path)[1] for path in getattr(args, "allow_script", [])]
+
+    def mappings(items):
+        result = {}
+        for item in items:
+            region, separator, value = item.partition("=")
+            if not separator or not region or not value:
+                raise SystemExit("pool mappings must use REGION=VALUE")
+            result[region] = value
+        return result
+
+    subnets = mappings(getattr(args, "subnet", []))
+    canaries = mappings(getattr(args, "readiness_instance", []))
     for region in regions:
         pool_id = f"pool-{region}-{args.instance_type}"
         cur = dict(defs.get(pool_id, {}))
@@ -197,6 +217,14 @@ def cmd_runtime_publish(args):
                 "runtime_artifact_digest": args.digest,
                 "criu_version": args.criu or cur.get("criu_version", ""),
                 "kernel_version": args.kernel or cur.get("kernel_version", ""),
+                "python_version": args.python or cur.get("python_version", ""),
+                "storage_gb": getattr(args, "storage_gb", 20),
+                "allowed_workload_digests": allowed
+                or cur.get("allowed_workload_digests", []),
+                "subnet_id": subnets.get(region, cur.get("subnet_id", "")),
+                "readiness_instance_id": canaries.get(
+                    region, cur.get("readiness_instance_id", "")
+                ),
                 "lifecycle": cur.get("lifecycle", "ACTIVE"),
                 "max_concurrent_migrations": cur.get("max_concurrent_migrations", 2),
             }
@@ -211,6 +239,82 @@ def cmd_runtime_publish(args):
     save_definitions_file(args.pools_file, defs)
     print(f"published {args.digest} to {len(regions)} pool(s) in {args.pools_file}")
     print("drift policy: digest mismatch → INCOMPATIBLE at compatibility check")
+
+
+def cmd_cancel(args):
+    registry = _registry(args)
+    job = registry.get(args.name)
+    if job["state"] in {"COMPLETED", "FAILED"}:
+        print("job is already terminal")
+        return
+    registry.transition(
+        job["job_id"],
+        job["state"],
+        expected_version=job["version"],
+        expected_epoch=job["execution_epoch"],
+        cancel_requested=True,
+    )
+    print("cancellation requested; the controller will verify and retire owned workers")
+
+
+def cmd_results(args):
+    job = _registry(args).get(args.name)
+    artifact = job.get("result_artifact")
+    if not artifact:
+        raise SystemExit("no durable result is available yet")
+    print(json.dumps(artifact["receipt"], indent=2))
+    if args.output:
+        import boto3
+        import hashlib
+        import os
+        import tempfile
+        from pathlib import Path
+
+        destination = Path(args.output).resolve()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".result-", dir=destination.parent)
+        os.close(fd)
+        try:
+            boto3.client("s3").download_file(
+                artifact["bucket"], artifact["key"], temporary
+            )
+            digest = hashlib.sha256()
+            with open(temporary, "rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != artifact["sha256"]:
+                raise SystemExit("result integrity check failed")
+            os.replace(temporary, destination)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        print(f"stdout saved to {destination}")
+
+
+def cmd_recover(args):
+    import uuid
+
+    registry = _registry(args)
+    job = registry.get(args.name)
+    if job["state"] not in {"RECOVERY_REQUIRED", "RECONCILIATION_REQUIRED"}:
+        raise SystemExit("recovery requires a quarantined job")
+    if not args.plan and args.action != "fail":
+        raise SystemExit("--plan is required for ownership recovery")
+    request = {
+        "request_id": uuid.uuid4().hex,
+        "plan_id": args.plan,
+        "action": args.action,
+        "execution_epoch": job["execution_epoch"],
+    }
+    registry.transition(
+        job["job_id"],
+        job["state"],
+        expected_version=job["version"],
+        expected_epoch=job["execution_epoch"],
+        recovery_request=request,
+    )
+    print(
+        "recovery requested; execution remains gated on ownership and receipt verification"
+    )
 
 
 def main(argv=None):
@@ -233,6 +337,14 @@ def main(argv=None):
     r.add_argument("--regions", default="")
     r.add_argument("--workload-type", default="batch")
     r.add_argument("--max-recovery-time", type=int, default=100)
+    r.add_argument(
+        "--runtime-digest",
+        default="",
+        help="Optional required runtime; otherwise pin the first admitted pool",
+    )
+    r.add_argument("--python-version", default="")
+    r.add_argument("--criu-version", default="")
+    r.add_argument("--kernel-version", default="")
 
     s = sub.add_parser("status", help="Show job state")
     s.add_argument("--name", required=True)
@@ -242,6 +354,24 @@ def main(argv=None):
 
     c = sub.add_parser("cost", help="Show savings summary")
     c.add_argument("--name", required=True)
+    cancel = sub.add_parser("cancel", help="Request verified worker cancellation")
+    cancel.add_argument("--name", required=True)
+    results = sub.add_parser(
+        "results", help="Read durable completion and optionally download stdout"
+    )
+    results.add_argument("--name", required=True)
+    results.add_argument("--output")
+    recover = sub.add_parser(
+        "recover", help="Request evidence-gated recovery of a quarantined job"
+    )
+    recover.add_argument("--name", required=True)
+    recover.add_argument(
+        "--plan",
+        help="Migration plan; may be omitted only for fail with no active migration",
+    )
+    recover.add_argument(
+        "--action", required=True, choices=["resume-source", "finalize-target", "fail"]
+    )
 
     rt = sub.add_parser("runtime", help="Runtime artifact operations")
     rtsub = rt.add_subparsers(dest="runtime_cmd", required=True)
@@ -255,22 +385,37 @@ def main(argv=None):
         "--ami",
         action="append",
         default=[],
-        help="REGION=AMI mapping (repeatable); AMI baking itself stays out-of-band v1",
+        help="REGION=AMI mapping (repeatable); AMI baking is handled separately",
     )
     pub.add_argument("--security-group", default="")
     pub.add_argument("--iam-profile", default="")
     pub.add_argument("--criu", default="")
     pub.add_argument("--kernel", default="")
     pub.add_argument("--python", default="")
+    pub.add_argument("--storage-gb", type=int, default=20)
+    pub.add_argument("--allow-script", action="append", default=[])
+    pub.add_argument("--subnet", action="append", default=[], help="REGION=SUBNET")
+    pub.add_argument(
+        "--readiness-instance",
+        action="append",
+        default=[],
+        help="REGION=INSTANCE of an existing qualified canary",
+    )
     pub.add_argument("--pools-file", default="config/pools.json")
 
     args = ap.parse_args(argv)
     if args.cmd == "runtime":
         cmd_runtime_publish(args)
         return
-    {"run": cmd_run, "status": cmd_status, "history": cmd_history, "cost": cmd_cost}[
-        args.cmd
-    ](args)
+    {
+        "run": cmd_run,
+        "status": cmd_status,
+        "history": cmd_history,
+        "cost": cmd_cost,
+        "cancel": cmd_cancel,
+        "results": cmd_results,
+        "recover": cmd_recover,
+    }[args.cmd](args)
 
 
 if __name__ == "__main__":

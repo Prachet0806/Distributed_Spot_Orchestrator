@@ -95,6 +95,13 @@ class CompatibilityEngine:
         if dim_status.status != CompatibilityStatus.COMPATIBLE:
             status = dim_status.status
 
+        status = (
+            CompatibilityStatus.INCOMPATIBLE
+            if any(d.status == CompatibilityStatus.INCOMPATIBLE for d in dimensions)
+            else CompatibilityStatus.UNKNOWN
+            if any(d.status == CompatibilityStatus.UNKNOWN for d in dimensions)
+            else CompatibilityStatus.COMPATIBLE
+        )
         assessment = CompatibilityAssessment(
             assessment_id=str(uuid.uuid4()),
             pool_id=pool.pool_id,
@@ -127,7 +134,17 @@ class CompatibilityEngine:
         self, req: WorkloadRequirements, pool: CandidatePool
     ) -> CompatibilityDimensionResult:
         if pool.instance_type:
-            pool_cpu = self._extract_cpu(pool.instance_type)
+            pool_cpu = (
+                pool.vcpus
+                if pool.vcpus is not None
+                else self._extract_cpu(pool.instance_type)
+            )
+            if pool_cpu is None:
+                return CompatibilityDimensionResult(
+                    "cpu",
+                    CompatibilityStatus.UNKNOWN,
+                    "Instance CPU metadata unavailable",
+                )
             if pool_cpu < req.min_cpu:
                 return CompatibilityDimensionResult(
                     dimension="cpu",
@@ -142,7 +159,17 @@ class CompatibilityEngine:
         self, req: WorkloadRequirements, pool: CandidatePool
     ) -> CompatibilityDimensionResult:
         if pool.instance_type:
-            pool_mem = self._extract_memory_mb(pool.instance_type)
+            pool_mem = (
+                pool.memory_mb
+                if pool.memory_mb is not None
+                else self._extract_memory_mb(pool.instance_type)
+            )
+            if pool_mem is None:
+                return CompatibilityDimensionResult(
+                    "memory",
+                    CompatibilityStatus.UNKNOWN,
+                    "Instance memory metadata unavailable",
+                )
             if pool_mem < req.min_memory_mb:
                 return CompatibilityDimensionResult(
                     dimension="memory",
@@ -176,10 +203,13 @@ class CompatibilityEngine:
     def _check_storage(
         self, req: WorkloadRequirements, pool: CandidatePool
     ) -> CompatibilityDimensionResult:
-        if (
-            pool.capacity_profile.max_instances > 0
-            and req.min_storage_gb > pool.capacity_profile.max_instances * 10
-        ):
+        if pool.storage_gb is None:
+            return CompatibilityDimensionResult(
+                "storage",
+                CompatibilityStatus.UNKNOWN,
+                "Worker volume capacity is not configured",
+            )
+        if req.min_storage_gb > pool.storage_gb:
             return CompatibilityDimensionResult(
                 dimension="storage",
                 status=CompatibilityStatus.INCOMPATIBLE,
@@ -217,6 +247,12 @@ class CompatibilityEngine:
                 status=CompatibilityStatus.INCOMPATIBLE,
                 reason="Runtime artifact digest mismatch",
             )
+        for name in ("python_version", "criu_version", "kernel_version"):
+            required = getattr(req, name)
+            if required and getattr(pool.runtime_profile, name) != required:
+                return CompatibilityDimensionResult(
+                    "runtime", CompatibilityStatus.INCOMPATIBLE, f"{name} mismatch"
+                )
         return CompatibilityDimensionResult(
             dimension="runtime", status=CompatibilityStatus.COMPATIBLE
         )
@@ -259,14 +295,43 @@ class CompatibilityEngine:
             dimension="reconnectability", status=CompatibilityStatus.COMPATIBLE
         )
 
-    def _extract_cpu(self, instance_type: str) -> int:
-        parts = instance_type.split(".")
-        if len(parts) >= 2:
-            try:
-                return int(parts[1])
-            except ValueError:
-                pass
-        return 1
+    def _extract_cpu(self, instance_type: str) -> int | None:
+        # Offline catalog for established fixtures; production attaches the
+        # provider's DescribeInstanceTypes facts to each CandidatePool.
+        family, _, size = instance_type.partition(".")
+        if family == "t2":
+            return {
+                "nano": 1,
+                "micro": 1,
+                "small": 1,
+                "medium": 2,
+                "large": 2,
+                "xlarge": 4,
+                "2xlarge": 8,
+            }.get(size)
+        if family == "t3":
+            return {
+                "nano": 2,
+                "micro": 2,
+                "small": 2,
+                "medium": 2,
+                "large": 2,
+                "xlarge": 4,
+                "2xlarge": 8,
+            }.get(size)
+        sizes = {
+            "large": 2,
+            "xlarge": 4,
+            "2xlarge": 8,
+            "4xlarge": 16,
+            "9xlarge": 36,
+            "12xlarge": 48,
+            "18xlarge": 72,
+            "24xlarge": 96,
+        }
+        if family in {"m5", "c5", "r5"}:
+            return sizes.get(size)
+        return None
 
     def _extract_memory_mb(self, instance_type: str) -> int:
         type_prefix = instance_type.split(".")[0]
@@ -318,4 +383,4 @@ class CompatibilityEngine:
         size = instance_type.split(".")[-1] if "." in instance_type else ""
         if family in memory_map and size in memory_map[family]:
             return memory_map[family][size]
-        return 1024
+        return None

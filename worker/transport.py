@@ -173,6 +173,18 @@ class SSHWorkerTransport(WorkerTransport):
             sftp.close()
             ssh.close()
 
+    def fetch_file(self, remote, local):
+        import stat
+
+        ssh, sftp = self._sftp()
+        try:
+            if not stat.S_ISREG(sftp.lstat(remote).st_mode):
+                raise ValueError("result must be a regular file")
+            sftp.get(remote, str(local))
+        finally:
+            sftp.close()
+            ssh.close()
+
     def close(self):
         try:
             if self._ssh is not None:

@@ -60,7 +60,10 @@ class CheckpointStore:
             try:
                 return self._docs.put(doc, expected_version=version)
             except Exception as exc:
-                if not conditional_failure(exc) and str(exc) != "concurrent record update":
+                if (
+                    not conditional_failure(exc)
+                    and str(exc) != "concurrent record update"
+                ):
                     raise
         raise RuntimeError("checkpoint concurrent update retry limit exceeded")
 
@@ -88,9 +91,13 @@ class CheckpointStore:
         try:
             cands = [
                 d
-                for d in self._docs.query_index("LineageIndex", "lineage_id", lineage_id)
+                for d in self._docs.query_index(
+                    "LineageIndex", "lineage_id", lineage_id
+                )
                 if d.get("lineage_id") == lineage_id
                 and d.get("durability") in ("DURABLE", "VALIDATED")
+                and not d.get("gc_claimed")
+                and not d.get("deleted")
             ]
         except (AttributeError, TypeError):
             return None
@@ -102,15 +109,23 @@ class CheckpointStore:
     def set_durability(self, checkpoint_id: str, to_state: str) -> dict:
         if to_state not in _DURABILITY_ORDER:
             raise ValueError(f"unknown durability {to_state}")
+
         def change(doc):
             cur = doc.get("durability", "LOCAL")
             if _DURABILITY_ORDER[to_state] < _DURABILITY_ORDER.get(cur, 0):
-                raise RuntimeError(f"durability is monotonic: {cur} -> {to_state} refused")
+                raise RuntimeError(
+                    f"durability is monotonic: {cur} -> {to_state} refused"
+                )
             doc["durability"] = to_state
+
         return self._mutate(checkpoint_id, change)
 
     def publish_durable(
-        self, checkpoint_id: str, *, checksum: str, size_bytes: int,
+        self,
+        checkpoint_id: str,
+        *,
+        checksum: str,
+        size_bytes: int,
         artifact_location: str,
     ) -> dict:
         """Commit artifact identity and durability in one versioned write."""
@@ -118,9 +133,10 @@ class CheckpointStore:
             raise ValueError("durable checkpoint requires artifact metadata")
 
         def change(doc):
-            if doc.get("durability") in {"DURABLE", "VALIDATED"} and doc.get(
-                "checksum"
-            ) != checksum:
+            if (
+                doc.get("durability") in {"DURABLE", "VALIDATED"}
+                and doc.get("checksum") != checksum
+            ):
                 raise RuntimeError("durable checkpoint artifact identity conflict")
             doc.update(
                 durability=(
@@ -136,9 +152,20 @@ class CheckpointStore:
 
     def lock(self, checkpoint_id: str, migration_id: str) -> dict:
         def change(doc):
+            if doc.get("gc_claimed") or doc.get("deleted"):
+                raise RuntimeError("checkpoint is being retired")
             locks = doc.setdefault("locks", [])
             if migration_id not in locks:
                 locks.append(migration_id)
+
+        return self._mutate(checkpoint_id, change)
+
+    def claim_for_gc(self, checkpoint_id):
+        def change(doc):
+            if doc.get("locks"):
+                raise RuntimeError("checkpoint is in use")
+            doc["gc_claimed"] = True
+
         return self._mutate(checkpoint_id, change)
 
     def unlock(self, checkpoint_id: str, migration_id: str) -> dict:
@@ -165,6 +192,7 @@ class CheckpointStore:
                 d
                 for d in self._docs.all()
                 if d.get("durability") in ("DURABLE", "VALIDATED")
+                and not d.get("deleted")
             ),
             key=lambda d: d.get("created_at", ""),
             reverse=True,
@@ -178,7 +206,7 @@ class CheckpointStore:
         out = []
         for doc in self._docs.all():
             cid = doc["checkpoint_id"]
-            if cid in keep or doc.get("locks"):
+            if cid in keep or doc.get("locks") or doc.get("deleted"):
                 continue
             try:
                 created = datetime.fromisoformat(doc.get("created_at", ""))

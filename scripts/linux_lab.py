@@ -5,6 +5,7 @@ The filesystem object service proves bytes/integrity, not AWS KMS or IAM.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -35,7 +36,14 @@ def port():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", default="lab-results")
+    parser.add_argument("--ticks", type=int, default=500)
+    parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--lose-response", choices=["dump", "restore", "transfer"])
     args = parser.parse_args()
+    if args.ticks < 200:
+        parser.error(
+            "--ticks must be at least 200 to allow migration before completion"
+        )
     if sys.platform != "linux" or os.geteuid() != 0:
         raise SystemExit("real Linux lab requires Linux root")
     run(["criu", "check"], timeout=60)
@@ -67,6 +75,14 @@ def main():
     evidence = {
         "kernel": run(["uname", "-r"]),
         "criu": run(["criu", "--version"]),
+        "criu_sha256": hashlib.sha256(
+            Path(shutil.which("criu")).read_bytes()
+        ).hexdigest(),
+        "python": run(["python3", "--version"]),
+        "libc": run(["ldd", "--version"]).splitlines()[0],
+        "evidence_level": "real-criu-wsl"
+        if "microsoft" in run(["uname", "-r"]).lower()
+        else "real-criu-native",
         "aws": "NOT_RUN",
         "worker_isolation": "PID and mount namespaces",
         "checks": [],
@@ -192,6 +208,28 @@ def main():
                 evidence["checks"].append({f"{name}_control_integrity": True})
                 transports[name] = transport
 
+            lost_commands = []
+            if args.lose_response:
+                host = "source" if args.lose_response == "dump" else "target"
+                original_command = transports[host].run_command
+                marker = {
+                    "dump": "criu_wrapper.sh dump ",
+                    "restore": "restore run ",
+                    "transfer": "verify-artifact commit ",
+                }[args.lose_response]
+
+                def lose_response(command, timeout=60):
+                    response = original_command(command, timeout=timeout)
+                    if marker in command:
+                        lost_commands.append(command)
+                        if len(lost_commands) == 1 and response["returncode"] == 0:
+                            raise ConnectionError(
+                                "lab dropped a successful executor response"
+                            )
+                    return response
+
+                transports[host].run_command = lose_response
+
             source = transports["source"]
             specification = {
                 "operation_id": "launch-local",
@@ -203,18 +241,19 @@ def main():
             }
             script = lab / "workload.py"
             script.write_text(
-                "from worker.jobs.fixture import run\nrun(total_ticks=100000, persist_every=1, "
+                "import json\nfrom worker.jobs.fixture import run\n"
+                f"result = run(total_ticks={args.ticks}, persist_every=1, work_per_tick=10, "
                 "sleep_per_tick=.02, progress_path='/opt/job_workspace/progress.json')\n"
+                "print('RESULT=' + json.dumps(result, sort_keys=True), flush=True)\n"
             )
             source.send_file(script, "/opt/job_workspace/workload.py")
-            import hashlib
-
             specification["script_digest"] = (
                 "sha256:" + hashlib.sha256(script.read_bytes()).hexdigest()
             )
             spec = lab / "launch.json"
             spec.write_text(json.dumps(specification))
             source.send_file(spec, "/opt/job_workspace/launch.json")
+            workload_started = time.monotonic()
             result = source.run_command(
                 "cd /opt/job_workspace && WORKER_PROVIDER=local python3 -I "
                 "/opt/spot-worker-control/control_entry.py launch "
@@ -223,6 +262,26 @@ def main():
             if result["returncode"] != 0:
                 raise RuntimeError(result)
             identity = json.loads(result["stdout"])
+            if args.baseline:
+                completion_path = lab / "source/workspace/completion.json"
+                deadline = time.monotonic() + args.ticks * 0.02 + 60
+                while not completion_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                completion = json.loads(completion_path.read_text())
+                assert completion["state"] == "COMPLETED"
+                workload_log = (lab / "source/workspace/workload.log").read_text()
+                results = [
+                    json.loads(line[7:])
+                    for line in workload_log.splitlines()
+                    if line.startswith("RESULT=")
+                ]
+                assert len(results) == 1
+                evidence.update(
+                    outcome="BASELINE_COMPLETED",
+                    completion_seconds=time.monotonic() - workload_started,
+                    final_result=results[0],
+                )
+                return
             time.sleep(0.5)
             registry = MemoryRegistry()
             registry.create(
@@ -246,6 +305,22 @@ def main():
                 checkpoint_store=checkpoints,
                 dump_handler=make_dump_handler_for(transports.__getitem__),
                 restore_handler=make_restore_handler_for(transports.__getitem__),
+            )
+            from orchestrator.criu_handlers import (
+                make_dump_status_provider_for,
+                make_restore_status_provider_for,
+            )
+
+            dump_status = make_dump_status_provider_for(
+                transports.__getitem__, operations
+            )
+            restore_status = make_restore_status_provider_for(
+                transports.__getitem__, operations, plans
+            )
+            checkpoint.status_provider = lambda op: (
+                dump_status(op)
+                if operations.get(op)["request"]["step_name"] == "checkpointing"
+                else restore_status(op)
             )
             worker = WorkerExecution(transports.__getitem__)
 
@@ -274,7 +349,9 @@ def main():
                 response = transports[host].run_command(
                     "cat /opt/job_workspace/progress.json"
                 )
-                return {"progress_delta": json.loads(response["stdout"])["tick"]}
+                # Match the production dump snapshot's normalized progress, not
+                # a raw tick counter (which would always fail exact comparison).
+                return {"progress_delta": json.loads(response["stdout"])["progress"]}
 
             def contained_probe(**kwargs):
                 ctx = next(iter(contexts.values()))
@@ -394,7 +471,7 @@ def main():
             before = snapshot("fixture", "post")["progress_delta"]
             time.sleep(0.3)
             after = snapshot("fixture", "post")["progress_delta"]
-            assert after > before
+            assert after > before or (lab / "target/workspace/completion.json").exists()
             assert fence("verify")["process_dead"]
             assert registry.get("fixture")["public_ip"] == "target"
             assert registry.get("fixture")["execution_epoch"] == 1
@@ -407,7 +484,60 @@ def main():
                 checkpoint_bytes=checkpoints.get(outcome.checkpoint_id)["size_bytes"],
                 audit_events=[r["event_type"] for r in audit.list_by_job("fixture")],
             )
+            # Complete the real restored process and compare its deterministic
+            # output with an uninterrupted run of exactly the same work.
+            deadline = time.monotonic() + args.ticks * 0.02 + 30
+            completion_path = lab / "target/workspace/completion.json"
+            while not completion_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            completion = json.loads(completion_path.read_text())
+            evidence["completion_seconds"] = time.monotonic() - workload_started
+            assert completion["state"] == "COMPLETED", completion
+            assert completion["execution_epoch"] == 1, completion
+            assert completion["instance_id"] == "target", completion
+            from worker.jobs.fixture import run as fixture
+
+            baseline = fixture(
+                total_ticks=args.ticks, work_per_tick=10, sleep_per_tick=0
+            )
+            workload_log = (lab / "target/workspace/workload.log").read_text()
+            results = [
+                json.loads(line[7:])
+                for line in workload_log.splitlines()
+                if line.startswith("RESULT=")
+            ]
+            assert results == [baseline], (results, baseline)
+            evidence.update(
+                final_output_equivalent=True,
+                final_result=results[0],
+                completion=completion,
+            )
+            if args.lose_response:
+                assert len(lost_commands) == 1, "external effect was blindly reissued"
+                evidence["response_loss"] = {
+                    "phase": args.lose_response,
+                    "effect_calls": len(lost_commands),
+                    "resolved_by_receipt": True,
+                }
         finally:
+            # Preserve full diagnostics before temporary worker files disappear.
+            for name in ("source", "target"):
+                workspace = lab / name / "workspace"
+                destination = output / name
+                destination.mkdir(exist_ok=True)
+                for filename in (
+                    "workload.log",
+                    "completion.json",
+                    "execution.json",
+                    "progress.json",
+                ):
+                    if (workspace / filename).is_file():
+                        shutil.copyfile(workspace / filename, destination / filename)
+                for logfile in workspace.glob("checkpoints/*/*.log"):
+                    shutil.copyfile(
+                        logfile,
+                        destination / (logfile.parent.name + "-" + logfile.name),
+                    )
             for transport in transports.values():
                 transport.close()
             for process in processes:

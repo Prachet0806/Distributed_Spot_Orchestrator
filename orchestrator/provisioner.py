@@ -27,6 +27,8 @@ class Provisioner:
         operation_store=None,
         regions=(),
         ec2_factory=None,
+        lease_region=None,
+        lease_table="spot_arbitrage_control_plane_lease",
     ):
         self.key_name = key_name
         self.max_spot_price = max_spot_price
@@ -35,6 +37,8 @@ class Provisioner:
         self.operation_store = operation_store
         self.regions = tuple(regions)
         self.ec2_factory = ec2_factory
+        self.lease_region = lease_region
+        self.lease_table = lease_table
         if operation_store is not None:
             for doc in operation_store._docs.all():
                 result = doc.get("result") or {}
@@ -83,7 +87,9 @@ class Provisioner:
         }
         from orchestrator.worker_bootstrap import control_userdata
 
-        user_data = control_userdata(int(tags.get("execution_epoch", 0)))
+        user_data = control_userdata(
+            int(tags.get("execution_epoch", 0)), self.lease_region, self.lease_table
+        )
         iid, ip, dns = provision_instance(
             region=definition["region"],
             ami_id=definition["ami_id"],
@@ -97,6 +103,7 @@ class Provisioner:
             iam_profile=definition.get("iam_profile"),
             subnet_id=definition.get("subnet_id"),
             user_data=user_data,
+            storage_gb=definition.get("storage_gb"),
         )
         result = ProvisionResult(
             iid,
@@ -170,11 +177,20 @@ class Provisioner:
 
     def _client(self, region):
         import boto3
+        from botocore.config import Config
 
         return (
             self.ec2_factory(region)
             if self.ec2_factory
-            else boto3.client("ec2", region_name=region)
+            else boto3.Session().client(
+                "ec2",
+                region_name=region,
+                config=Config(
+                    connect_timeout=3,
+                    read_timeout=10,
+                    retries={"max_attempts": 2, "mode": "standard"},
+                ),
+            )
         )
 
     def get_instance_state(self, instance_id):
@@ -189,6 +205,30 @@ class Provisioner:
         if region is None:
             raise ValueError(f"Unknown instance ownership: {instance_id}")
         self._client(region).terminate_instances(InstanceIds=[instance_id])
+        return True
+
+    def terminate_owned(self, instance_id, region, job_id):
+        """Re-discover ownership after restart; never trust an ID alone."""
+        client = self._client(region)
+        response = client.describe_instances(InstanceIds=[instance_id])
+        rows = [
+            i for r in response.get("Reservations", []) for i in r.get("Instances", [])
+        ]
+        if len(rows) != 1:
+            raise ValueError("instance identity is ambiguous")
+        instance = rows[0]
+        tags = {t["Key"]: t["Value"] for t in instance.get("Tags", [])}
+        if (
+            tags.get("managed_by") != "spot-arbitrage-v2"
+            or tags.get("job_id") != job_id
+        ):
+            raise ValueError("instance ownership tags mismatch")
+        if instance["State"]["Name"] != "terminated":
+            client.terminate_instances(InstanceIds=[instance_id])
+            client.get_waiter("instance_terminated").wait(
+                InstanceIds=[instance_id], WaiterConfig={"Delay": 5, "MaxAttempts": 24}
+            )
+        self._regions[instance_id] = region
         return True
 
 

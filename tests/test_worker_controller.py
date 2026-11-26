@@ -175,13 +175,13 @@ def test_activation_requires_lease_and_restored_process_identity():
 def test_bootstrap_binds_imdsv2_identity_and_epoch():
     from orchestrator.worker_bootstrap import control_userdata
 
-    script = control_userdata(7)
+    script = control_userdata(7, "us-east-1")
     assert script.startswith("#!/bin/bash\n") and "\r" not in script
     assert '"admission_epoch": 7' in script
     assert 'method="PUT"' in script
     assert '"instanceId"' in script
     with pytest.raises(ValueError):
-        control_userdata(-1)
+        control_userdata(-1, "us-east-1")
 
 
 # -- W5 refusal → finding --

@@ -75,6 +75,7 @@ class MigrationExecutionState:
     provisioned: bool = False
     pool_slot_held: bool = False  # Track C3: per-pool concurrency slot
     source_snapshot: dict | None = None
+    rollback_verified: bool = False
 
 
 # MigrationState -> PlanStepType name for plan_store tracking.
@@ -438,6 +439,15 @@ class MigrationCoordinator:
         return self._execution_state
 
     # -- phases --
+    def request_preemption(self):
+        state = self._execution_state
+        if (
+            state is not None
+            and state.plan.regime != MigrationRegime.EMERGENCY
+            and state.current_state not in _POST_FENCE_STATES
+        ):
+            state.abort_requested = True
+
     def _execute_prechecking(self):
         state = self._execution_state
         plan = state.plan
@@ -516,6 +526,8 @@ class MigrationCoordinator:
             )
             checkpoint_id = getattr(result, "checkpoint_id", plan.migration_id)
             state.checkpoint_id = checkpoint_id
+            if self.checkpoint_store is not None:
+                self.checkpoint_store.lock(checkpoint_id, plan.migration_id)
             if state.source_snapshot is None:
                 state.source_snapshot = getattr(
                     result, "snapshot", None
@@ -578,11 +590,15 @@ class MigrationCoordinator:
         state = self._execution_state
         if state is not None and state.pool_slot_held:
             if self.pool_reservations is not None:
-                if state.current_state not in {
-                    MigrationState.SUCCESS,
-                    MigrationState.ABORTED,
-                    MigrationState.SUPERSEDED,
-                }:
+                if (
+                    state.current_state
+                    not in {
+                        MigrationState.SUCCESS,
+                        MigrationState.ABORTED,
+                        MigrationState.SUPERSEDED,
+                    }
+                    and not state.rollback_verified
+                ):
                     return  # uncertain resources keep their reservation until reconciliation
                 self.pool_reservations.release(
                     state.plan.target_pool_id, state.plan.migration_id
@@ -641,7 +657,6 @@ class MigrationCoordinator:
 
     def _execute_transferring(self):
         state = self._execution_state
-        plan = state.plan
         op_id = self._start_operation("transferring")
         try:
             transfer = self.transfer_manager
@@ -945,6 +960,7 @@ class MigrationCoordinator:
             self._fail_operation(op_id, str(e))
             self._audit("CLEANUP_DEFERRED", reason=str(e))
             state.cleanup_deferred = True
+            self._save_execution_context() if self.plan_store is not None else None
 
     # -- transitions / gates --
     def _transition_to(self, new_state: MigrationState, callback=None):
@@ -1085,6 +1101,15 @@ class MigrationCoordinator:
 
     def _final_gate(self, plan: MigrationPlan, step: str):
         """Last check before an irreversible step: expiry + deadline + epoch."""
+        if (
+            self._execution_state.abort_requested
+            and not self._execution_state.fencing_confirmed
+        ):
+            raise MigrationAborted("arbitrage preempted by an interruption")
+        if not self._execution_state.fencing_confirmed and (
+            self._get_job(plan.job_id) or {}
+        ).get("cancel_requested"):
+            raise MigrationAborted("job cancellation requested")
         if plan.is_expired() and not self._execution_state.fencing_confirmed:
             self._execution_state.replan_requested = "plan-expired"
             self._execution_state.replan_context = {"phase": step}
@@ -1239,7 +1264,16 @@ class MigrationCoordinator:
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         fut = pool.submit(func)
         try:
-            return fut.result(timeout=eff)
+            result = fut.result(timeout=eff)
+            if getattr(result, "outcome", None) == "UNKNOWN":
+                if probe is None:
+                    raise OperationUnknownError(
+                        "executor reported UNKNOWN without a status probe"
+                    )
+                return self._resolve_unknown(
+                    probe, op_id, 0, RuntimeError("executor reported UNKNOWN")
+                )
+            return result
         except concurrent.futures.TimeoutError as e:
             if probe is None:
                 raise OperationUnknownError(
@@ -1470,6 +1504,11 @@ class MigrationCoordinator:
                     f"{step_name} has an existing {journal['state']} operation; reconcile before retry"
                 )
         with self._operation_lock:
+            if self.plan_store is not None:
+                step_type = _STATE_STEP_TYPES.get(MigrationState(step_name.upper()))
+                self.plan_store.bind_operation(
+                    self._execution_state.plan.plan_id, step_type, op_id
+                )
             self._execution_state.operations.append(
                 OperationRecord(
                     operation_id=op_id,
@@ -1507,6 +1546,8 @@ class MigrationCoordinator:
                 "provisioned",
                 "fencing_confirmed",
                 "expected_epoch",
+                "cleanup_deferred",
+                "rollback_verified",
             )
         }
         self.plan_store.save_execution_context(state.plan.plan_id, context)
@@ -1522,6 +1563,26 @@ class MigrationCoordinator:
                     op.completed_at = datetime.utcnow()
                     op.status = "UNKNOWN" if unknown else "FAILED"
                     op.error = error
+                    if unknown and self.plan_store is not None:
+                        doc = self.plan_store.get_plan(
+                            self._execution_state.plan.plan_id
+                        )
+                        step = next(
+                            (
+                                s
+                                for s in doc["steps"]
+                                if s.get("operation_id") == operation_id
+                            ),
+                            None,
+                        )
+                        if step and step["state"] == "RUNNING":
+                            self.plan_store.update_step_state(
+                                doc["plan_id"],
+                                step["step_id"],
+                                "RUNNING",
+                                "UNKNOWN",
+                                operation_id,
+                            )
                     break
 
     # -- registry bridge --
@@ -1675,6 +1736,7 @@ class MigrationCoordinator:
                     state.plan,
                     "RUNNING" if cleanup_ok and source_ok else "RECOVERY_REQUIRED",
                 )
+                state.rollback_verified = cleanup_ok and source_ok
             except MigrationFailed:
                 pass
 
@@ -1691,6 +1753,8 @@ class MigrationCoordinator:
         except Exception as exc:
             logger.error("MIGRATION_FAILED audit write failed: %s", exc)
         self._transition_to(MigrationState.FAILED)
+        if self.plan_store is not None:
+            self._save_execution_context()
 
     def _has_durable_checkpoint(self, state: MigrationExecutionState) -> bool:
         if self.checkpoint_store is None:

@@ -86,7 +86,7 @@ def test_old_result_and_tolerance_shapes_are_rejected():
 def test_real_provisioner_requires_complete_aws_pool():
     with patch("orchestrator.instance_manager.provision_instance") as launch:
         with pytest.raises(ValueError, match="Invalid target pool"):
-            Provisioner(key_name="key").provision_from_pool(
+            Provisioner(key_name="key", lease_region="us-east-1").provision_from_pool(
                 {"pool_id": "p", "region": "us-east-1", "instance_type": "t3.micro"}
             )
         launch.assert_not_called()
@@ -105,7 +105,7 @@ def test_real_pool_provisioning_replays_same_operation():
         "orchestrator.instance_manager.provision_instance",
         return_value=("i-worker", "10.0.0.1", "worker.example"),
     ) as launch:
-        executor = Provisioner(key_name="key")
+        executor = Provisioner(key_name="key", lease_region="us-east-1")
         first = executor.provision_from_pool(pool, operation_id="op")
         assert executor.provision_from_pool(pool, operation_id="op") is first
         launch.assert_called_once()

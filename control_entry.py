@@ -64,6 +64,7 @@ def main():
             "verify-artifact",
             "restore",
             "spot-monitor",
+            "readiness-probe",
         }:
             sys.argv.pop(1)
             if action == "launch":
@@ -74,6 +75,8 @@ def main():
                 from worker.restore_guard import main as action_main
             elif action == "spot-monitor":
                 from worker.spot_interrupt import main as action_main
+            elif action == "readiness-probe":
+                from worker.readiness_probe import main as action_main
             else:
                 from worker.artifact_verify import main as action_main
             return action_main()

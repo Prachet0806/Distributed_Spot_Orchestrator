@@ -31,7 +31,13 @@ def readiness_arguments(evidence, now=None):
 
     def domain(cls, name):
         raw = evidence.get(name, {}) if fresh else {}
-        return cls(**{field.name: raw.get(field.name) is True for field in fields(cls)})
+        return cls(
+            **{
+                field.name: raw.get(field.name) is True
+                for field in fields(cls)
+                if field.name != "observed_at"
+            }
+        )
 
     capacity = evidence.get("capacity", {}) if fresh else {}
     confidence = capacity.get("confidence", 0)

@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,11 +55,16 @@ def _heartbeat_payload(progress_path=None):
     }
     try:
         identity = json.loads(Path(WORKSPACE_ROOT, "execution.json").read_text())
-        for field in ("job_id", "instance_id", "execution_epoch", "process_start"):
-            if field in identity:
-                payload[field] = identity[field]
+        if identity.get("job_id") == payload["job_id"]:
+            for field in ("job_id", "instance_id", "execution_epoch", "process_start"):
+                if field in identity:
+                    payload[field] = identity[field]
     except FileNotFoundError:
         pass
+    if "process_start" not in payload and sys.platform == "linux":
+        payload["process_start"] = (
+            Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        )
     if progress_path:
         try:
             with open(progress_path) as f:
@@ -85,6 +91,27 @@ def _heartbeat(stop_event, interval=15.0, progress_path=None):
 
 
 def main():
+    from worker.resource_limits import apply_workload_limits
+
+    apply_workload_limits()
+    operation = os.getenv("WORKLOAD_LAUNCH_OPERATION")
+    if operation:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                identity = json.loads(
+                    Path(WORKSPACE_ROOT, "execution.json").read_text()
+                )
+                if (
+                    identity.get("operation_id") == operation
+                    and identity.get("pid") == os.getpid()
+                ):
+                    break
+            except (OSError, ValueError):
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError("launcher did not publish the execution identity")
+            time.sleep(0.02)
     job_name = os.getenv("WORKLOAD_JOB", "monte_carlo")
     if job_name not in JOBS and not os.getenv("WORKLOAD_SCRIPT"):
         raise ValueError("unsupported workload name")
@@ -115,6 +142,8 @@ def main():
     elif job_name == "fixture":
         kwargs["total_ticks"] = int(os.getenv("WORKLOAD_TICKS", "2000"))
         kwargs["sleep_per_tick"] = float(os.getenv("WORKLOAD_TICK_SLEEP", "0.001"))
+    result = None
+    failure = None
     try:
         if os.getenv("WORKLOAD_SCRIPT"):
             import runpy
@@ -127,10 +156,48 @@ def main():
             result = {"script": "completed"}
         else:
             result = job(**kwargs)
+    except BaseException as exc:
+        if isinstance(exc, SystemExit) and exc.code in (0, None):
+            result = {"script": "completed"}
+        else:
+            failure = f"{type(exc).__name__}: {exc}"
+            raise
     finally:
-        pre_checkpoint(progress_path)
+        try:
+            pre_checkpoint(progress_path)
+        except Exception as exc:
+            failure = failure or f"Final checkpoint failed: {exc}"
         stop_event.set()
-    print(f"Job finished: {result}")
+        heartbeat_thread.join(timeout=2)
+        receipt = _heartbeat_payload(progress_path)
+        receipt.pop("workload", None)
+        receipt.update(
+            schema="completion/v1",
+            state="FAILED" if failure else "COMPLETED",
+            result=result,
+            error=failure[:4096] if failure else None,
+        )
+        # Bound the registry-facing receipt; full stdout remains in workload.log.
+        if len(json.dumps(receipt, default=str).encode()) > 65536:
+            receipt["result"] = {
+                "truncated": True,
+                "reason": "result exceeds 64 KiB; use stdout artifact",
+            }
+        receipt = json.loads(json.dumps(receipt, default=str))
+        try:
+            print(f"Job finished: {result}", flush=True)
+            sys.stderr.flush()
+        except OSError as exc:
+            # A full/limited stdout must not prevent the small terminal receipt.
+            receipt["state"] = "FAILED"
+            receipt["error"] = f"Output publication failed: {exc}"[:4096]
+            sink = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(sink, 1)
+                os.dup2(sink, 2)
+            finally:
+                os.close(sink)
+        write_json(Path(WORKSPACE_ROOT) / "completion.json", receipt)
     return result
 
 

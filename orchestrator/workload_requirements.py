@@ -61,6 +61,9 @@ class WorkloadRequirements:
     required_secret_refs: list[str] = field(default_factory=list)
     placement: PlacementConstraints = field(default_factory=PlacementConstraints)
     reconnectable: bool = True
+    python_version: str | None = None
+    criu_version: str | None = None
+    kernel_version: str | None = None
 
     def __post_init__(self):
         if isinstance(self.gpu, dict):

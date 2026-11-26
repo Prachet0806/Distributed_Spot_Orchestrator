@@ -110,16 +110,6 @@ def _ready():
 
 def test_first_tick_builds_pools():
     """Reproduces main.py per-job loop pool construction (Bug #1)."""
-    # The pool types remain directly in main; capacity evidence is built in
-    # readiness_evidence after the loop was split into smaller modules.
-    import orchestrator.main as main_mod
-
-    for name in (
-        "PoolRuntimeProfile",
-        "PoolCapacityProfile",
-    ):
-        assert hasattr(main_mod, name), f"main.py missing import: {name}"
-
     # Exact construction block from the loop — must not raise.
     pool = CandidatePool(
         pool_id="pool-us-east-1-c6i.large",
@@ -133,6 +123,9 @@ def test_first_tick_builds_pools():
             artifact_digest="sha256:abc123", architecture="x86_64"
         ),
         capacity_profile=PoolCapacityProfile(max_instances=10),
+        vcpus=2,
+        memory_mb=4096,
+        storage_gb=20,
     )
     assert pool.region == "us-east-1"
 
@@ -567,7 +560,7 @@ def _pending_job(job_id="adm-1", **over):
         "workload_type": "batch",
         "workload_contract": {
             "name": job_id,
-            "script": "job.py",
+            "script": "worker/jobs/monte_carlo.py",
             "resources": {"cpu": 1, "memory_mb": 512, "gpu": False, "storage_gb": 10},
             "placement": {"regions": ["us-east-1", "us-west-2"]},
         },
@@ -661,6 +654,16 @@ def _pending_deps(job, **over):
                 "provider": "aws",
                 "region": r,
                 "ami_id": f"ami-{r}",
+                "instance_type": "t3.micro",
+                "vcpus": 2,
+                "memory_mb": 1024,
+                "storage_gb": 20,
+                "allowed_workload_digests": [
+                    "sha256:"
+                    + __import__("hashlib")
+                    .sha256(Path("worker/jobs/monte_carlo.py").read_bytes())
+                    .hexdigest()
+                ],
                 "lifecycle": "ACTIVE",
                 "runtime_artifact_digest": "sha256:" + "a" * 64,
             },
@@ -798,7 +801,9 @@ def test_pending_lifecycle_in_real_registry(tmp_path):
     p.write_text(_json.dumps({}))
     reg = MemoryRegistry(_json.loads(p.read_text()))
     res = JobAdmissionManager(default_regions=["us-east-1"]).admit(
-        WorkloadContract(name="e2e-adm", script="job.py", regions=("us-east-1",)),
+        WorkloadContract(
+            name="e2e-adm", script="worker/jobs/monte_carlo.py", regions=("us-east-1",)
+        ),
         reg,
         job_id="e2e-adm",
     )
@@ -814,10 +819,18 @@ def test_pending_lifecycle_in_real_registry(tmp_path):
 
 
 def test_multijob_states_include_pending():
-    """Admitted jobs must be visible to the loop without CLI overrides."""
-    src = Path("orchestrator/main.py").read_text()
-    assert '"PENDING", "RUNNING"' in src
-    assert 'default="PENDING,RUNNING"' in src
+    """Admission, recovery and terminal cleanup run without CLI overrides."""
+    from orchestrator.main import DEFAULT_JOB_STATES
+
+    assert set(DEFAULT_JOB_STATES) == {
+        "PENDING",
+        "RUNNING",
+        "MIGRATING",
+        "RECOVERY_REQUIRED",
+        "RECONCILIATION_REQUIRED",
+        "COMPLETED",
+        "FAILED",
+    }
 
 
 def _wiring_plan(job_id="j1", regime="ARBITRAGE", target="us-west-2"):
@@ -928,6 +941,9 @@ def test_requirements_carry_runtime_drift_identity():
             artifact_digest="sha256:stale", architecture="x86_64"
         ),
         capacity_profile=PoolCapacityProfile(max_instances=10),
+        vcpus=2,
+        memory_mb=4096,
+        storage_gb=20,
     )
     dims = {
         d.dimension: d.status.value

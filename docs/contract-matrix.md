@@ -256,24 +256,7 @@ Every component specification must contain an **Applicable Contracts** section r
 
 The component specification must explain how it implements or consumes the contract; it must not redefine contract semantics.
 
-## 10. Next Artifact
-
-The next architecture artifact is:
-
-**Migration Coordinator — State Transition & Abort-Safety Matrix**
-
-For every Coordinator state it must define:
-
-- entry conditions
-- exit conditions
-- authoritative owner
-- durable state
-- external side effects
-- abort semantics
-- rollback behavior
-- cleanup
-- retry semantics
-- timeout
-- emergency deadline behavior
-- fencing implications
-- Reconciliation behavior
+Component responsibility and code boundaries now live in the
+[component design set](component-design/README.md). This matrix remains the
+cross-component contract inventory; it does not prescribe a separate future
+document set.

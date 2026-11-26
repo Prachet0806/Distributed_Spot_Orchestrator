@@ -16,7 +16,7 @@ from storage.plan_store import PlanStore
 from storage.pool_registry import PoolRegistryStore
 
 
-def test_production_iteration_preserves_unqualified_pending_job(monkeypatch):
+def test_production_iteration_rejects_invalid_contract_before_actuation(monkeypatch):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     with mock_aws():
@@ -79,7 +79,7 @@ def test_production_iteration_preserves_unqualified_pending_job(monkeypatch):
         assert run_iteration(create_context(**wiring, migrate=False)) is not False
         assert registry.get("fixture")["state"] == "PENDING"
         assert run_iteration(create_context(**wiring, migrate=True)) is not False
-        assert registry.get("fixture")["state"] == "PENDING"
+        assert registry.get("fixture")["state"] == "FAILED"
 
 
 @pytest.mark.parametrize(
@@ -92,6 +92,7 @@ def test_production_iteration_preserves_unqualified_pending_job(monkeypatch):
             ]
         },
         {"orphans": [{"job_id": "j", "migration_id": "m"}]},
+        {"abandoned": [{"plan_id": "p", "job_id": "j", "reason": "DEADLINE_EXCEEDED"}]},
     ],
 )
 def test_restart_frontier_is_quarantined_without_reissuing_operations(report):

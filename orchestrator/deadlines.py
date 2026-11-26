@@ -20,7 +20,7 @@ def wan_allowance_seconds(
 ) -> float:
     """Per-pair WAN allowance with default fallback (§24.1, ADR-011).
 
-    Pairs are unordered (`a/b`); allowances are estimates until Track A6
+    Pairs are unordered (`a/b`); allowances are estimates until roadmap M3
     replaces them with measured P95 command-leg latencies.
     """
     exec_cfg = (baseline or {}).get("execution", {})

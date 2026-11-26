@@ -212,6 +212,24 @@ def _unknown_ops(out):
     return [o for o in out.operations if o.status == "UNKNOWN"]
 
 
+def test_returned_unknown_is_probed_without_reissuing(tmp_path):
+    coordinator, _ = _coordinator(_registry(tmp_path))
+    calls = []
+    expected = _restore("c")
+
+    def execute():
+        calls.append("restore")
+        return RestoreResult(
+            checkpoint_id="c", success=False, duration_seconds=0, outcome="UNKNOWN"
+        )
+
+    result = coordinator._run_with_timeout(
+        execute, 1, "op", lambda op: {"state": "SUCCEEDED", "result": expected}
+    )
+    assert result is expected
+    assert calls == ["restore"]
+
+
 # -- S08: provision UNKNOWN resolves without blind retry --
 def test_s08_provision_unknown_resolves_succeeded(tmp_path):
     reg = _registry(tmp_path)

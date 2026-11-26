@@ -160,6 +160,9 @@ class WorkloadLauncher:
             validate_trusted_digest(digest)
             script = stage_trusted_script(script, digest)
         self._init_db()
+        from worker.resource_limits import require_disk_headroom
+
+        require_disk_headroom(self.workspace)
         request = json.dumps(specification, sort_keys=True)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -191,6 +194,7 @@ class WorkloadLauncher:
             }
         )
         env["WORKLOAD_SCRIPT"] = str(script)
+        env["WORKLOAD_LAUNCH_OPERATION"] = op
         env["WORKLOAD_ARGUMENTS"] = json.dumps(specification.get("arguments", []))
         env.update({str(k): str(v) for k, v in environment.items()})
         # File-backed standard streams avoid terminal/socket dependencies at dump.

@@ -36,7 +36,7 @@ def run(
     start_tick = state["tick"]
     for tick in range(start_tick, total_ticks):
         if stop_event is not None and stop_event.is_set():
-            _persist(progress_path, state)
+            _persist(progress_path, state, total_ticks)
             return dict(state, interrupted=True)
         acc = state["accumulator"]
         for _ in range(work_per_tick):
@@ -44,14 +44,14 @@ def run(
         state["accumulator"] = acc
         state["tick"] = tick + 1
         if progress_path and (state["tick"] % persist_every == 0):
-            _persist(progress_path, state)
+            _persist(progress_path, state, total_ticks)
         if sleep_per_tick:
             time.sleep(sleep_per_tick)
-    _persist(progress_path, state)
+    _persist(progress_path, state, total_ticks)
     return dict(state, interrupted=False)
 
 
-def _persist(progress_path, state):
+def _persist(progress_path, state, total_ticks=None):
     if not progress_path:
         return
     directory = os.path.dirname(progress_path)
@@ -66,6 +66,7 @@ def _persist(progress_path, state):
                 observed_at=datetime.now(timezone.utc).isoformat(),
                 job_id=os.getenv("WORKLOAD_JOB_ID", "local-job"),
                 execution_epoch=int(os.getenv("WORKLOAD_EXECUTION_EPOCH", "0")),
+                progress=min(1.0, state["tick"] / total_ticks) if total_ticks else None,
             )
             try:
                 with open(

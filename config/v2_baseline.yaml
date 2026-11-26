@@ -27,10 +27,10 @@ execution:
   step_timeout_seconds: 60
   unknown_resolution_timeout_seconds: 30
   # Protocols §24.1: WAN allowances are initial estimates; replace with
-  # measured P95 per-pair latencies before the multi-region pilot (Track A6).
+  # measured P95 per-pair latencies before the multi-region pilot (roadmap M3).
   ingestion_skew_margin_seconds: 5
   # Interruption notice window when the provider signal carries none
-  # (Track A: replaced by real IMDS notice windows as ingestion lands).
+  # Replace this estimate with measured IMDS notice windows during qualification.
   emergency_window_seconds: 120
   wan_allowance_seconds:
     default: 15.0
@@ -54,7 +54,7 @@ transfer:
   multipart_part_size_bytes: 67108864
 
 runtime:
-  engine_version: v2
+  baseline_version: v2
   worker_os: ubuntu-22.04
   worker_arch: x86_64
   criu: pinned

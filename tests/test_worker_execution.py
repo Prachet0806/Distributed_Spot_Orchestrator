@@ -33,6 +33,7 @@ def test_controller_activation_waits_for_target_heartbeat():
                         "instance_id": "i-target",
                         "execution_epoch": 1,
                         "pid": 42,
+                        "process_start": "start",
                         "observed_at": datetime.now(timezone.utc).isoformat(),
                     }
                 ),
@@ -76,7 +77,7 @@ def test_fence_gate_rechecks_target_containment():
         None, None, None, None, None, None, target_containment_probe=lambda state: False
     )
     coordinator._execution_state = SimpleNamespace(
-        expected_epoch=0, fencing_confirmed=False
+        expected_epoch=0, fencing_confirmed=False, abort_requested=False
     )
     plan = SimpleNamespace(
         job_id="j", regime=MigrationRegime.ARBITRAGE, is_expired=lambda: False
@@ -123,6 +124,7 @@ def test_direct_activation_uses_privileged_fixed_control_path():
                             "instance_id": "i-target",
                             "execution_epoch": 1,
                             "pid": 42,
+                            "process_start": "start",
                             "observed_at": datetime.now(timezone.utc).isoformat(),
                         }
                     ),

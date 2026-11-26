@@ -53,7 +53,7 @@ resource "aws_instance" "spot_worker" {
   instance_type = var.instance_type # Locked for Phase 1 CPU compatibility
   key_name      = var.ssh_key_name
 
-  vpc_security_group_ids = [aws_security_group.spot_worker_sg.id]
+  vpc_security_group_ids = [aws_security_group.spot_worker_sg[0].id]
   iam_instance_profile   = aws_iam_instance_profile.worker_profile.name
 
   # Spot Request
@@ -66,7 +66,7 @@ resource "aws_instance" "spot_worker" {
   }
 
   # The Bootstrap Script
-  user_data = replace(file("${path.module}/userdata.sh"), "\r\n", "\n")
+  user_data = replace(replace(file("${path.module}/userdata.sh"), "__CONTROL_PLANE_REGION__", var.target_region), "\r\n", "\n")
 
   metadata_options {
     http_tokens   = "required"

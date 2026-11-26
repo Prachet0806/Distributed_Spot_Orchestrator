@@ -62,9 +62,9 @@ def test_create_ssh_client_tofu_is_loud_and_explicit(tmp_path):
 
 def test_deploy_refuses_silent_tofu(tmp_path):
     with pytest.raises(SystemExit, match="silent first-connect TOFU"):
-        deploy_worker.deploy("1.2.3.4", _key(tmp_path), ".")
+        deploy_worker.deploy("1.2.3.4", _key(tmp_path))
     with pytest.raises(SystemExit, match="--pin requires --known-hosts"):
-        deploy_worker.deploy("1.2.3.4", _key(tmp_path), ".", pin=True)
+        deploy_worker.deploy("1.2.3.4", _key(tmp_path), pin=True)
 
 
 # -- D2: orchestrator SSHClient strict mode --

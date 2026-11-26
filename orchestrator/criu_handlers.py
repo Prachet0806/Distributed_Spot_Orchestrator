@@ -21,17 +21,25 @@ logger = logging.getLogger(__name__)
 def _collect_dump(transport, job_id, checkpoint_id, images_dir, started):
     local_root = Path(tempfile.mkdtemp(prefix="checkpoint-images-"))
     local = local_root / "images"
-    transport.fetch_directory(images_dir, str(local))
+    try:
+        transport.fetch_directory(images_dir, str(local))
+    except BaseException:
+        import shutil
+
+        # local_root is exactly the directory allocated above, never a caller path.
+        shutil.rmtree(local_root)
+        raise
     import hashlib
 
     digest = hashlib.sha256()
     size = 0
     for image in sorted(local.rglob("*")):
         if image.is_file():
-            data = image.read_bytes()
             digest.update(str(image.relative_to(local)).encode())
-            digest.update(data)
-            size += len(data)
+            with image.open("rb") as stream:
+                for data in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(data)
+                    size += len(data)
     return CheckpointResult(
         checkpoint_id=checkpoint_id,
         size_bytes=size,
@@ -331,6 +339,9 @@ def make_dump_status_provider_for(
                 images_dir,
                 time.monotonic(),
             )
+            result.execution_epoch = int(request["execution_epoch"])
+            result.job_id = request["job_id"]
+            result.lineage_id = request["job_id"]
             return {"state": "SUCCEEDED", "result": result}
         except Exception as exc:
             logger.warning("dump status uncertain for %s: %s", operation_id, exc)

@@ -141,6 +141,13 @@ class DynamoRegistry:
                 # (public_ip/instance_id/pool) without a lifecycle move.
                 # Version still bumps, so concurrent stagings CAS-conflict.
                 v2_ok = True
+            if (
+                to_state == current_state
+                and attrs
+                and expected_version is not None
+                and expected_epoch is not None
+            ):
+                v2_ok = True  # identity/version-bound telemetry or operator request
             if not v2_ok:
                 raise RuntimeError(
                     f"Invalid state transition: {current_state} -> {to_state} for {job_id}"

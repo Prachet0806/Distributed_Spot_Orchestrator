@@ -116,3 +116,6 @@ class PoolRegistryStore:
 
     def get_pool(self, pool_id: str) -> dict:
         return self._docs.get(pool_id)
+
+    def list_pools(self) -> list[dict]:
+        return self._docs.all()

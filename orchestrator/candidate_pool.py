@@ -33,6 +33,7 @@ class PoolRuntimeProfile:
     kernel_version: str | None = None
     criu_version: str | None = None
     required_libraries: list[str] = field(default_factory=list)
+    python_version: str | None = None
 
 
 @dataclass
@@ -71,6 +72,9 @@ class CandidatePool:
     # and per-pool migration concurrency limit (double-guarded).
     lifecycle: str = "ACTIVE"
     max_concurrent_migrations: int = 2  # v2_baseline concurrency default
+    vcpus: int | None = None
+    memory_mb: int | None = None
+    storage_gb: int | None = None
 
     def transition_lifecycle(self, target: str) -> str:
         """Advance lifecycle along legal edges; raises on illegal jumps."""
@@ -97,6 +101,9 @@ class CandidatePool:
             "version": self.version,
             "lifecycle": self.lifecycle,
             "max_concurrent_migrations": self.max_concurrent_migrations,
+            "vcpus": self.vcpus,
+            "memory_mb": self.memory_mb,
+            "storage_gb": self.storage_gb,
         }
 
     @classmethod
@@ -123,6 +130,9 @@ class CandidatePool:
             version=data.get("version", 1),
             lifecycle=data.get("lifecycle", "ACTIVE"),
             max_concurrent_migrations=int(data.get("max_concurrent_migrations", 2)),
+            vcpus=data.get("vcpus"),
+            memory_mb=data.get("memory_mb"),
+            storage_gb=data.get("storage_gb"),
         )
 
 

@@ -1,4 +1,5 @@
 resource "aws_security_group" "spot_worker_sg" {
+  count       = var.create_demo_worker ? 1 : 0
   name        = "spot-worker-sg-phase1"
   description = "Allow SSH from Orchestrator and internal communication"
 

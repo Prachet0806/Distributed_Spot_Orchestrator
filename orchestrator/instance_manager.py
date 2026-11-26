@@ -21,6 +21,7 @@ def provision_instance(
     iam_profile=None,
     subnet_id=None,
     user_data=None,
+    storage_gb=None,
 ):
     """
     Provision a spot instance and return (instance_id, public_ip, public_dns).
@@ -97,6 +98,27 @@ def provision_instance(
     }
     if user_data:
         launch_spec["UserData"] = user_data
+    if storage_gb is not None:
+        if (
+            isinstance(storage_gb, bool)
+            or not isinstance(storage_gb, int)
+            or storage_gb <= 0
+        ):
+            raise ValueError("storage_gb must be a positive integer")
+        images = ec2.describe_images(ImageIds=[ami_id])["Images"]
+        if len(images) != 1 or images[0].get("RootDeviceType") != "ebs":
+            raise ValueError("supported worker image requires an EBS root volume")
+        launch_spec["BlockDeviceMappings"] = [
+            {
+                "DeviceName": images[0]["RootDeviceName"],
+                "Ebs": {
+                    "VolumeSize": storage_gb,
+                    "VolumeType": "gp3",
+                    "Encrypted": True,
+                    "DeleteOnTermination": True,
+                },
+            }
+        ]
     if iam_profile:
         launch_spec["IamInstanceProfile"] = (
             {"Arn": iam_profile}

@@ -80,7 +80,7 @@ def create_ssh_client(
 
 
 def deploy(
-    ip, key_path, project_root, known_hosts_path=None, pin=False, allow_tofu=False
+    ip, key_path, known_hosts_path=None, pin=False, allow_tofu=False
 ):
     print(f"🔎 Verifying pinned worker image: {ip}")
 
@@ -142,11 +142,6 @@ def main(argv=None):
     parser.add_argument("--ip", required=True, help="Public IP of the worker")
     parser.add_argument("--key", required=True, help="Path to SSH private key")
     parser.add_argument(
-        "--root",
-        default=".",
-        help="Kept for CLI continuity; image contents are immutable",
-    )
-    parser.add_argument(
         "--known-hosts",
         default=None,
         help="Pinned known_hosts file for this deployment",
@@ -173,7 +168,6 @@ def main(argv=None):
     deploy(
         args.ip,
         args.key,
-        args.root,
         known_hosts_path=args.known_hosts,
         pin=args.pin,
         allow_tofu=args.allow_tofu,

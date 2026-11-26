@@ -142,6 +142,7 @@ class CheckpointManager:
             )
         result.status = "DURABLE"
         self._record_store(result, durability="DURABLE")
+        self.cleanup_local(result.checkpoint_id)
         return result
 
     def restore(
@@ -236,8 +237,37 @@ class CheckpointManager:
         )
 
     def cleanup(self, migration_id: str):
+        self.cleanup_local(migration_id)
         if migration_id in self._checkpoints:
             del self._checkpoints[migration_id]
+
+    def cleanup_local(self, checkpoint_id):
+        import shutil
+        import tempfile
+        from pathlib import Path
+
+        result = self._checkpoints.get(checkpoint_id)
+        if result is None and self.checkpoint_store is not None:
+            doc = self.checkpoint_store.get(checkpoint_id)
+            from types import SimpleNamespace
+
+            result = SimpleNamespace(local_path=doc.get("local_path", ""))
+        if result is None or not result.local_path:
+            return
+        path = Path(result.local_path).resolve()
+        root = path.parent
+        # Only this component's allocated spool directory may be removed.
+        if (
+            path.name != "images"
+            or not root.name.startswith("checkpoint-images-")
+            or root.parent != Path(tempfile.gettempdir()).resolve()
+        ):
+            return  # external caller owns paths not allocated by our dump handler
+        if root.exists():
+            shutil.rmtree(root)
+        result.local_path = ""
+        if self.checkpoint_store is not None:
+            self.checkpoint_store.update(checkpoint_id, local_path="")
 
     def get_checkpoint(self, migration_id: str) -> CheckpointResult | None:
         return self._checkpoints.get(migration_id)

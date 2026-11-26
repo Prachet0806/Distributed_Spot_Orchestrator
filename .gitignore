@@ -41,7 +41,6 @@ awscliv2.zip
 Thumbs.db
 
 # Project specific
-storage/job_registry.json
 *.tar.gz
 /tmp/
 ami-stage/

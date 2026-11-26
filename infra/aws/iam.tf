@@ -62,6 +62,12 @@ resource "aws_iam_policy" "worker_s3_checkpoint_policy" {
         Resource = "${aws_s3_bucket.checkpoints.arn}/*"
       },
       {
+        Sid      = "RemoveReadinessCanary"
+        Effect   = "Allow"
+        Action   = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource = "${aws_s3_bucket.checkpoints.arn}/readiness/*"
+      },
+      {
         Sid      = "CheckpointObjectWrite"
         Effect   = "Allow"
         Action   = ["s3:PutObject"]
@@ -206,7 +212,7 @@ resource "aws_iam_policy" "orchestrator_ec2_policy" {
       {
         Sid      = "WorkerDescribe"
         Effect   = "Allow"
-        Action   = ["ec2:DescribeInstances", "ec2:DescribeInstanceStatus"]
+        Action   = ["ec2:DescribeInstances", "ec2:DescribeInstanceStatus", "ec2:DescribeInstanceTypes", "ec2:DescribeImages", "ec2:GetSpotPlacementScores"]
         Resource = "*"
       },
       {
@@ -303,13 +309,13 @@ resource "aws_iam_policy" "orchestrator_s3_policy" {
       {
         Sid      = "CheckpointBucketRead"
         Effect   = "Allow"
-        Action   = ["s3:ListBucket"]
+        Action   = ["s3:ListBucket", "s3:ListBucketVersions"]
         Resource = aws_s3_bucket.checkpoints.arn
       },
       {
         Sid      = "CheckpointObjectRead"
         Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:DeleteObject"]
+        Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:DeleteObject", "s3:DeleteObjectVersion"]
         Resource = "${aws_s3_bucket.checkpoints.arn}/*"
       },
       {

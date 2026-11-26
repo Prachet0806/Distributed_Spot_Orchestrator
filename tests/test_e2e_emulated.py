@@ -156,6 +156,7 @@ def test_emulated_arbitrage_migration_end_to_end(tmp_path):
             artifact_digest="sha256:abc123", architecture="x86_64"
         ),
         capacity_profile=PoolCapacityProfile(max_instances=10),
+        storage_gb=20,
     )
     compat = CompatibilityEngine().assess(requirements, pool)
     ready = ReadinessEngine().assess(

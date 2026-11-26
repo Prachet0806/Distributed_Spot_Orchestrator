@@ -243,7 +243,17 @@ class S3Manager:
     def delete(self, checkpoint_id):
         self._validate_identity(checkpoint_id)
         for suffix in (".manifest.json", ".sha256", ".tar.gz"):
-            self.s3.delete_object(Bucket=self.bucket, Key=checkpoint_id + suffix)
+            key = checkpoint_id + suffix
+            # The bucket is versioned; a delete marker alone does not reclaim storage.
+            pages = self.s3.get_paginator("list_object_versions").paginate(
+                Bucket=self.bucket, Prefix=key
+            )
+            for page in pages:
+                for item in page.get("Versions", []) + page.get("DeleteMarkers", []):
+                    if item["Key"] == key:
+                        self.s3.delete_object(
+                            Bucket=self.bucket, Key=key, VersionId=item["VersionId"]
+                        )
 
 
 def main():

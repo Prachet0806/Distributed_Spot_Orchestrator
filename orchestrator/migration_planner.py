@@ -61,6 +61,7 @@ class MigrationPlan:
     source_host: str = ""
     source_instance_id: str = ""
     source_process_start: str = ""
+    source_region: str = ""
 
     def is_expired(self, now: datetime | None = None) -> bool:
         now = now or datetime.utcnow()
@@ -208,6 +209,7 @@ class MigrationPlanner:
             plan.source_host = source_identity.get("public_ip", "")
             plan.source_instance_id = source_identity.get("instance_id", "")
             plan.source_process_start = source_identity.get("process_start", "")
+            plan.source_region = source_identity.get("region", "")
         plan.plan_hash = self.compute_hash(plan)
         self._issued[plan.migration_id] = plan
         return plan
@@ -273,6 +275,7 @@ class MigrationPlanner:
         successor.source_host = old_plan.source_host
         successor.source_instance_id = old_plan.source_instance_id
         successor.source_process_start = old_plan.source_process_start
+        successor.source_region = old_plan.source_region
         successor.authorization_reference = (
             f"{successor.authorization_reference}|replan:{reason}"
         )
@@ -301,6 +304,7 @@ class MigrationPlanner:
                 "host": plan.source_host,
                 "instance_id": plan.source_instance_id,
                 "process_start": plan.source_process_start,
+                "region": plan.source_region,
             },
             "migration_id": plan.migration_id,
             "regime": plan.regime.value,
@@ -410,7 +414,19 @@ class MigrationPlanner:
                 rollback_class=STEP_ROLLBACK[name],
                 failure_injection_points=list(injection_points.get(name, [])),
             )
-            seconds = est.get(name.lower())
+            duration_name = {
+                "PRECHECK": "prechecking",
+                "CHECKPOINT": "checkpointing",
+                "PERSIST": "persisting",
+                "PROVISION": "provisioning",
+                "TRANSFER": "transferring",
+                "RESTORE": "restoring",
+                "FENCE": "fencing",
+                "VALIDATE": "validating",
+                "ACTIVATE": "activating",
+                "FINALIZE": "finalizing",
+            }[name]
+            seconds = est.get(duration_name, est.get(name.lower()))
             if seconds is not None:
                 step.resource_requirements = {"estimated_seconds": seconds}
             dag.append(step)
@@ -432,7 +448,7 @@ class MigrationPlanner:
                 (
                     s.estimated_seconds
                     for s in feasibility.steps
-                    if s.name == "checkpoint"
+                    if s.name in {"checkpointing", "checkpoint"}
                 ),
                 None,
             )
@@ -440,7 +456,7 @@ class MigrationPlanner:
                 (
                     s.estimated_seconds
                     for s in feasibility.steps
-                    if s.name == "provision"
+                    if s.name in {"provisioning", "provision"}
                 ),
                 None,
             )
@@ -448,39 +464,52 @@ class MigrationPlanner:
                 (
                     s.estimated_seconds
                     for s in feasibility.steps
-                    if s.name == "transfer"
+                    if s.name in {"transferring", "transfer"}
                 ),
                 None,
             )
             restore_est = next(
-                (s.estimated_seconds for s in feasibility.steps if s.name == "restore"),
+                (
+                    s.estimated_seconds
+                    for s in feasibility.steps
+                    if s.name in {"restoring", "restore"}
+                ),
                 None,
             )
             validate_est = next(
                 (
                     s.estimated_seconds
                     for s in feasibility.steps
-                    if s.name == "validate"
+                    if s.name in {"validating", "validate"}
                 ),
                 None,
             )
 
-            if checkpoint_est:
+            if checkpoint_est is not None:
                 steps[1] = PlanStepDuration("checkpointing", checkpoint_est, 0.7)
-            if provision_est:
-                steps.append(
-                    PlanStepDuration(
-                        "provisioning", provision_est, 0.7, parallel_group="prep"
-                    )
+            steps[1].parallel_group = "prep"
+            steps[2] = PlanStepDuration(
+                "persisting",
+                next(
+                    (
+                        s.estimated_seconds
+                        for s in feasibility.steps
+                        if s.name == "persisting"
+                    ),
+                    None,
+                ),
+                0.6,
+            )
+            steps.append(
+                PlanStepDuration(
+                    "provisioning", provision_est, 0.7, parallel_group="prep"
                 )
-            if transfer_est:
-                steps.append(PlanStepDuration("transferring", transfer_est, 0.8))
-            if restore_est:
-                steps.append(PlanStepDuration("restoring", restore_est, 0.7))
-            if validate_est:
-                steps.append(PlanStepDuration("validating", validate_est, 0.8))
+            )
+            steps.append(PlanStepDuration("transferring", transfer_est, 0.8))
+            steps.append(PlanStepDuration("restoring", restore_est, 0.7))
 
             steps.append(PlanStepDuration("fencing", 30.0, 0.9))
+            steps.append(PlanStepDuration("validating", validate_est, 0.8))
             steps.append(PlanStepDuration("activating", 10.0, 0.9))
             steps.append(PlanStepDuration("finalizing", 10.0, 0.9))
 
@@ -492,6 +521,7 @@ class MigrationPlanner:
                 PlanStepDuration("transferring", 60.0, 0.7),
                 PlanStepDuration("restoring", 60.0, 0.6),
                 PlanStepDuration("fencing", 30.0, 0.9),
+                PlanStepDuration("validating", 15.0, 0.8),
                 PlanStepDuration("activating", 10.0, 0.9),
                 PlanStepDuration("finalizing", 10.0, 0.9),
             ]
@@ -514,6 +544,8 @@ class MigrationPlanner:
         return None
 
     def _estimate_critical_path(self, steps: list[PlanStepDuration]) -> float | None:
+        if any(s.estimated_seconds is None for s in steps):
+            return None
         sequential = [s for s in steps if not s.parallel_group]
         parallel_groups: dict[str, list[PlanStepDuration]] = {}
         for s in steps:
@@ -522,7 +554,7 @@ class MigrationPlanner:
 
         total = sum(s.estimated_seconds for s in sequential if s.estimated_seconds)
         for group in parallel_groups.values():
-            group_max = max(s.estimated_seconds for s in group if s.estimated_seconds)
+            group_max = max(s.estimated_seconds for s in group)
             total += group_max
 
         return total if total > 0 else None

@@ -1,6 +1,7 @@
 # worker/controller.py — emulated worker controller (Track D3, W1–W5).
 """The only worker-side component permitted to act on control commands
-(component-architecture §12.6). Emulated here over injected collaborators;
+(component design: `docs/component-design/provisioning-and-worker-runtime.md`).
+Emulated here over injected collaborators;
 the live controller binds identity from the EC2 instance identity document
 (IMDS) and speaks over the SSH control channel (cutover scheduled).
 

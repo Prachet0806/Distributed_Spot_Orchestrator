@@ -11,7 +11,10 @@ downstream — never as user inputs.
 from __future__ import annotations
 
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+import hashlib
+import re
 from typing import Any
 
 CONTRACT_SCHEMA_VERSION = 1
@@ -35,6 +38,7 @@ class WorkloadContract:
     workload_type: str = "batch"
     max_recovery_time_s: int = 100
     schema_version: int = CONTRACT_SCHEMA_VERSION
+    script_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -81,6 +85,7 @@ class WorkloadContract:
                 rec.get("max_recovery_time_s", d.get("max_recovery_time_s", 100))
             ),
             schema_version=int(d.get("schema_version", CONTRACT_SCHEMA_VERSION)),
+            script_digest=d.get("script_digest", ""),
         )
 
 
@@ -110,6 +115,20 @@ class JobAdmissionManager:
             errors.append("memory_mb must be > 0")
         if not contract.regions and not self.default_regions:
             errors.append("at least one region is required")
+        if contract.gpu:
+            errors.append("GPU workloads are not supported")
+        if contract.storage_gb <= 0 or contract.max_recovery_time_s <= 0:
+            errors.append("storage and recovery time must be positive")
+        if contract.schema_version != CONTRACT_SCHEMA_VERSION:
+            errors.append("unsupported contract schema")
+        if contract.runtime_artifact_digest and not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", contract.runtime_artifact_digest
+        ):
+            errors.append("runtime digest must be sha256:<64 lowercase hex digits>")
+        try:
+            validate_script(contract.script, contract.script_digest)
+        except (ValueError, OSError, SyntaxError) as exc:
+            errors.append(str(exc))
         return errors
 
     def admit(
@@ -123,6 +142,8 @@ class JobAdmissionManager:
                 "; ".join(errors),
                 contract.to_dict(),
             )
+        script, digest = validate_script(contract.script, contract.script_digest)
+        contract = replace(contract, script=str(script), script_digest=digest)
         jid = job_id or f"{contract.name}-{uuid.uuid4().hex[:8]}"
         regions = list(contract.regions) or list(self.default_regions)
         row = {
@@ -166,3 +187,19 @@ class JobAdmissionManager:
                 jid, "REJECTED", f"registry write failed: {exc}", contract.to_dict()
             )
         return AdmissionResult(jid, "ADMITTED", "contract-v1", contract.to_dict())
+
+
+def validate_script(script, expected_digest=""):
+    path = Path(script).resolve()
+    if not path.is_file() or path.suffix != ".py":
+        raise ValueError(
+            "script must be an existing reviewed Python file accessible to the controller"
+        )
+    if path.stat().st_size > 5 * 1024 * 1024:
+        raise ValueError("script exceeds the 5 MiB supported limit")
+    data = path.read_bytes()
+    compile(data, str(path), "exec")
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    if expected_digest and digest != expected_digest:
+        raise ValueError("script changed after admission")
+    return path, digest

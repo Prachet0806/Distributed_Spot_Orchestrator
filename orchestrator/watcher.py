@@ -18,7 +18,7 @@ class SpotPriceWatcher:
     - Parallel region polling (3x faster for 3 regions)
     """
 
-    def __init__(self, regions, instance_type, max_workers=None):
+    def __init__(self, regions, instance_type, max_workers=None, risk_provider=None):
         """
         Initialize spot price watcher.
 
@@ -29,6 +29,7 @@ class SpotPriceWatcher:
         """
         self.regions = regions
         self.instance_type = instance_type
+        self.risk_provider = risk_provider
         self.history = {r: [] for r in regions}
 
         # Cache EC2 clients per region - avoids recreation overhead
@@ -107,4 +108,12 @@ class SpotPriceWatcher:
             else 0.0
         )
 
-        return {"price": latest, "volatility": volatility, "timestamp": time.time()}
+        risk = (
+            self.risk_provider(region, self.instance_type) if self.risk_provider else {}
+        )
+        return {
+            "price": latest,
+            "volatility": volatility,
+            "timestamp": time.time(),
+            **risk,
+        }

@@ -1,7 +1,8 @@
 # orchestrator/interruption_ingestion.py — Market/Risk Monitor ingestion lane.
 """Spot-interruption ingestion: worker flag file → SpotInterruptionEvent.
 
-Ownership (component-architecture §2.2, Protocols §24.1): this lane owns
+Ownership (see `docs/component-design/observation-and-estimation.md` and
+protocol specification §24.1): this lane owns
 interruption-event ingestion + dedup and the authoritative
 absolute-deadline computation at ingestion. The deadline is computed
 ONCE here from the flag's `detected_at` (as `effective_at`) — never from
@@ -210,7 +211,9 @@ def is_stale_event(
     return False, "fresh"
 
 
-def read_spot_flag(host: str, flag_path: str, log=None) -> dict[str, Any] | None:
+def read_spot_flag(
+    host: str, flag_path: str, log=None, transport_for=None
+) -> dict[str, Any] | None:
     """Fetch + parse the worker interruption flag over SSH.
 
     Returns the raw flag doc (dict) or None on transport/parse failure.
@@ -219,14 +222,23 @@ def read_spot_flag(host: str, flag_path: str, log=None) -> dict[str, Any] | None
     `detected_at` fidelity for deadline math.
     """
     import json
+    import shlex
 
     try:
+        if transport_for is not None:
+            result = transport_for(host).run_command(
+                f"cat {shlex.quote(flag_path)}", timeout=3
+            )
+            if result.get("returncode") != 0:
+                return None
+            doc = json.loads(result.get("stdout", ""))
+            return doc if isinstance(doc, dict) else None
         from orchestrator.utils import SSHClient
 
         ssh = SSHClient(host)
         ssh.connect()
         try:
-            result = ssh.run_command(f"cat {flag_path}", check=False)
+            result = ssh.run_command(f"cat {shlex.quote(flag_path)}", check=False)
             stdout = (getattr(result, "stdout", "") or "").strip()
         finally:
             try:

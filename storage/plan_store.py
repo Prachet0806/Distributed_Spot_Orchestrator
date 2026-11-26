@@ -121,6 +121,23 @@ class PlanStore:
     def get_plan(self, plan_id: str) -> dict:
         return self._docs.get(plan_id)
 
+    def bind_operation(self, plan_id, step_type, operation_id):
+        with self._docs.lock:
+            doc = self.get_plan(plan_id)
+            step = next(
+                (s for s in doc["steps"] if s["type"].upper() == step_type), None
+            )
+            if step is None:
+                raise ValueError(
+                    f"execution step {step_type} absent from persisted plan"
+                )
+            if step.get("operation_id") not in (None, operation_id):
+                raise ValueError("step operation identity conflict")
+            version = doc["version"]
+            step["operation_id"] = operation_id
+            doc["version"] = version + 1
+            self._docs.put(doc, expected_version=version)
+
     def update_step_state(
         self,
         plan_id: str,

@@ -26,7 +26,7 @@ def _load_progress(progress_path):
     return state
 
 
-def _persist(progress_path, state):
+def _persist(progress_path, state, iterations=None):
     if not progress_path:
         return
     directory = os.path.dirname(progress_path)
@@ -41,6 +41,9 @@ def _persist(progress_path, state):
                 observed_at=datetime.now(timezone.utc).isoformat(),
                 job_id=os.getenv("WORKLOAD_JOB_ID", "local-job"),
                 execution_epoch=int(os.getenv("WORKLOAD_EXECUTION_EPOCH", "0")),
+                progress=min(1.0, state["iterations_done"] / iterations)
+                if iterations
+                else None,
             )
             try:
                 with open(
@@ -87,7 +90,9 @@ def run(
 
     for i in range(start, iterations):
         if stop_event is not None and stop_event.is_set():
-            _persist(progress_path, {"inside": inside, "iterations_done": i})
+            _persist(
+                progress_path, {"inside": inside, "iterations_done": i}, iterations
+            )
             print("Spot interruption detected; progress persisted.")
             return {
                 "pi": None,
@@ -99,10 +104,14 @@ def run(
         if x * x + y * y <= 1:
             inside += 1
         if (i + 1) % persist_every == 0:
-            _persist(progress_path, {"inside": inside, "iterations_done": i + 1})
+            _persist(
+                progress_path, {"inside": inside, "iterations_done": i + 1}, iterations
+            )
         if i % 1_000_000 == 0:
             time.sleep(0.01)
-    _persist(progress_path, {"inside": inside, "iterations_done": iterations})
+    _persist(
+        progress_path, {"inside": inside, "iterations_done": iterations}, iterations
+    )
     pi = (inside / iterations) * 4 if iterations else 0.0
     print(f"Estimated Pi = {pi}")
     return {

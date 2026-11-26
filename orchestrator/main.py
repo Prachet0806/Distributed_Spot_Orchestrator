@@ -1,14 +1,26 @@
 # orchestrator/main.py
 import argparse
+import json
 import logging
 import logging.config
 import os
 import re
+import shlex
 import threading
 import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
+
+DEFAULT_JOB_STATES = (
+    "PENDING",
+    "RUNNING",
+    "MIGRATING",
+    "RECOVERY_REQUIRED",
+    "RECONCILIATION_REQUIRED",
+    "COMPLETED",
+    "FAILED",
+)
 
 import yaml
 
@@ -17,11 +29,6 @@ from orchestrator.candidate_placement import (
     PlacementEngine,
     PlacementInput,
     PlacementPolicy,
-)
-from orchestrator.candidate_pool import (
-    CandidatePool,
-    PoolCapacityProfile,
-    PoolRuntimeProfile,
 )
 from orchestrator.candidate_readiness import (
     ReadinessEngine,
@@ -114,11 +121,19 @@ class HealthHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
-        if parsed.path == "/health":
-            self.send_response(200)
+        if parsed.path in {"/health", "/ready", "/live"}:
+            provider = getattr(self.server, "readiness_provider", None)
+            report = (
+                {"ready": True}
+                if parsed.path == "/live"
+                else provider()
+                if provider
+                else {"ready": False, "reasons": ["not initialized"]}
+            )
+            self.send_response(200 if report["ready"] else 503)
             self.send_header("Content-type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"ok"}')
+            self.wfile.write(json.dumps(report).encode())
             return
         self.send_response(404)
         self.end_headers()
@@ -127,9 +142,10 @@ class HealthHandler(BaseHTTPRequestHandler):
         return
 
 
-def start_health_server(port=8080, timeout=10):
+def start_health_server(port=8080, timeout=10, readiness_provider=None):
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     server.timeout = timeout
+    server.readiness_provider = readiness_provider
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
@@ -167,6 +183,8 @@ def _handle_pending_job(
     now,
     log=None,
     launch_handler=None,
+    resource_provider=None,
+    readiness_guard=None,
 ):
     """Own one PENDING tick: provision-then-promote. Never raises, never
     migrates. All worker facts (IP/instance/pid) are provisioner- or
@@ -225,6 +243,22 @@ def _handle_pending_job(
         if now - last < PENDING_PROVISION_RETRY_SECONDS:
             return
         pending_attempt[job_id] = now
+        from orchestrator.admission import validate_script
+
+        try:
+            contract = job["workload_contract"]
+            _, script_digest = validate_script(
+                contract["script"], contract.get("script_digest", "")
+            )
+        except (KeyError, ValueError, OSError, SyntaxError) as exc:
+            registry.transition(
+                job_id,
+                "FAILED",
+                expected_version=job["version"],
+                expected_epoch=job["execution_epoch"],
+                failure_reason=str(exc),
+            )
+            return
         requirements = _requirements_for_job(job, log)
         candidate_pools = {}
         for r in prices:
@@ -234,26 +268,17 @@ def _handle_pending_job(
             except Exception:
                 _def = None
             _def = _def or {}
+            if script_digest not in _def.get("allowed_workload_digests", []):
+                continue
             digest = _def.get("runtime_artifact_digest")
             if not isinstance(digest, str) or not re.fullmatch(
                 r"sha256:[0-9a-f]{64}", digest
             ):
                 continue
-            candidate_pools[r] = CandidatePool(
-                pool_id=pool_id,
-                provider=_def.get("provider", "aws"),
-                account_id=_def.get("account_id", ""),
-                region=_def.get("region", r),
-                availability_zone=_def.get("availability_zone", f"{r}a"),
-                instance_type=_def.get("instance_type", instance_type),
-                architecture=_def.get("architecture", "x86_64"),
-                runtime_profile=PoolRuntimeProfile(
-                    artifact_digest=digest,
-                    architecture=_def.get("architecture", "x86_64"),
-                ),
-                capacity_profile=PoolCapacityProfile(
-                    max_instances=_def.get("max_instances", 1)
-                ),
+            from orchestrator.pool_facts import candidate_from_definition
+
+            candidate_pools[r] = candidate_from_definition(
+                pool_id, _def, resource_provider
             )
             try:
                 candidate_pools[r].lifecycle = _def.get("lifecycle", "ACTIVE")
@@ -273,6 +298,8 @@ def _handle_pending_job(
                 registry, job_id, {"admission_status": "NO_ELIGIBLE_POOL"}, log
             )
             return
+        if readiness_guard is not None:
+            readiness_guard(f"pool-{target}-{instance_type}")
         if not rate_limiter.acquire(timeout=0):
             if log is not None:
                 try:
@@ -317,6 +344,12 @@ def _handle_pending_job(
                     "instance_id": getattr(result, "instance_id", None),
                     "provisioned_instance_id": getattr(result, "instance_id", None),
                     "pool_id": f"pool-{target}-{instance_type}",
+                    "region": target,
+                    "runtime_artifact_digest": _def["runtime_artifact_digest"],
+                    "runtime_versions": {
+                        key: _def.get(key)
+                        for key in ("python_version", "criu_version", "kernel_version")
+                    },
                     "admission_status": "provisioned",
                 },
                 log,
@@ -359,14 +392,19 @@ def _handle_pending_job(
                 pass
 
 
-def _spot_flag_detected(host, flag_path, log):
+def _spot_flag_detected(host, flag_path, log, transport_for=None):
     try:
+        if transport_for is not None:
+            result = transport_for(host).run_command(
+                f"test -f {shlex.quote(flag_path)}", timeout=3
+            )
+            return result.get("returncode") == 0
         from orchestrator.utils import SSHClient
 
         ssh = SSHClient(host)
         ssh.connect()
         result = ssh.run_command(
-            f"test -f {flag_path} && echo 1 || echo 0",
+            f"test -f {shlex.quote(flag_path)} && echo 1 || echo 0",
             check=False,
         )
         return result.stdout.strip() == "1"
@@ -434,7 +472,11 @@ def _requirements_for_job(job, log=None) -> "WorkloadRequirements":
     # at compatibility time (never a migration-time surprise).
     rt = contract.get("runtime", {}) if isinstance(contract, dict) else {}
     pl = contract.get("placement", {}) if isinstance(contract, dict) else {}
-    digest = rt.get("artifact_digest") or contract.get("runtime_artifact_digest", "")
+    digest = (
+        job.get("runtime_artifact_digest")
+        or rt.get("artifact_digest")
+        or contract.get("runtime_artifact_digest", "")
+    )
     regions = [str(r) for r in (pl.get("regions") or []) if r]
     secrets = list(contract.get("required_secret_refs", []) or [])
     return WorkloadRequirements(
@@ -444,6 +486,12 @@ def _requirements_for_job(job, log=None) -> "WorkloadRequirements":
         gpu=GPURequirement(required=gpu),
         min_storage_gb=storage,
         runtime_artifact_digest=digest or None,
+        python_version=job.get("runtime_versions", {}).get("python_version")
+        or rt.get("python"),
+        criu_version=job.get("runtime_versions", {}).get("criu_version")
+        or rt.get("criu"),
+        kernel_version=job.get("runtime_versions", {}).get("kernel_version")
+        or rt.get("kernel"),
         required_secret_refs=secrets,
         placement=PlacementConstraints(allowed_regions=regions),
         reconnectable=True,
@@ -671,7 +719,7 @@ def _select_initial_pool(
     placement_engine,
     log=None,
 ):
-    """Cheapest placement-ranked COMPATIBLE pool for an admitted job.
+    """Placement-ranked eligible pool for an admitted job.
 
     Readiness is not gated here — no worker exists yet to observe. The
     pick is compatibility ∩ placement order over contract regions with
@@ -746,12 +794,18 @@ def _select_initial_pool(
                 log.debug("Initial placement failed, first-compatible: %s", exc)
             except Exception:
                 pass
-    return eligible[0]
+    return None
 
 
 def quarantine_restart_frontiers(report, plan_store, registry, log):
     """Keep a recovered frontier inactive until its external receipts resolve."""
-    frontiers = [*report.get("resumed", []), *report.get("unknown_unresolved", [])]
+    # An expired pre-fence plan still owns a stopped source or allocated target.
+    # Deadline expiry is not evidence that those effects were rolled back.
+    frontiers = [
+        *report.get("resumed", []),
+        *report.get("unknown_unresolved", []),
+        *report.get("abandoned", []),
+    ]
     for item in frontiers:
         doc = plan_store.get_plan(item["plan_id"])
         if not doc.get("execution_plan"):
@@ -829,29 +883,106 @@ def run_iteration(context):
         return False
     now = context.wall_clock()
 
-    if price_cache["data"] and now - price_cache["ts"] < PRICE_CACHE_TTL:
+    if "assigned_prices" in context.values:
+        prices = context.values["assigned_prices"]
+    elif price_cache["data"] and now - price_cache["ts"] < PRICE_CACHE_TTL:
         prices = price_cache["data"]
     else:
         prices = watcher.poll()
         price_cache = {"ts": now, "data": prices}
 
     log.info("Prices: %s", {r: round(v["price"], 5) for r, v in prices.items()})
+    if not context.values.get("assigned_job") and getattr(
+        watcher, "risk_provider", None
+    ):
+        prices = {
+            r: {
+                **{
+                    k: v
+                    for k, v in data.items()
+                    if not k.startswith("risk_") and k != "interruption_probability"
+                },
+                **watcher.risk_provider(r, instance_type),
+            }
+            for r, data in prices.items()
+        }
 
-    if args.migrate and now - last_reconcile >= reconcile_interval:
-        reconciliation.reconcile(ReconciliationTrigger.PERIODIC_SWEEP)
-        last_reconcile = now
+    if (
+        args.migrate
+        and not context.values.get("assigned_job")
+        and now - last_reconcile >= reconcile_interval
+    ):
+
+        def sweep():
+            reconciliation.reconcile(ReconciliationTrigger.PERIODIC_SWEEP)
+            if context.values.get("maintenance") is not None:
+                context.values["maintenance"].sweep()
+
+        runner = context.values.get("background_maintenance")
+        if runner is None:
+            sweep()
+            last_reconcile = now
+        elif runner.submit(sweep):
+            last_reconcile = now
 
     jobs = []
-    if args.multi_job:
+    if context.values.get("assigned_job"):
+        jobs = [registry.get(context.values["assigned_job"])]
+    elif args.multi_job:
         for st in include_states:
             jobs.extend(registry.list_by_state(st))
     else:
         jobs = [registry.get(args.job_id)]
 
+    dispatcher = context.values.get("dispatcher")
+    if dispatcher is not None:
+        from orchestrator.runtime_context import RuntimeContext
+
+        def notice(job):
+            if (
+                not args.check_spot_flag
+                or not job.get("public_ip")
+                or job["state"] not in {"RUNNING", "MIGRATING"}
+            ):
+                return None
+            return _ingestion.read_spot_flag(
+                job["public_ip"], args.spot_flag_path, log, transport_for=_transport_for
+            )
+
+        notices = dispatcher.notices(jobs, notice)
+        for item in jobs:
+            job_id = item["job_id"]
+            values = {
+                **context.values,
+                "dispatcher": None,
+                "execution_dispatcher": dispatcher,
+                "assigned_job": job_id,
+                "assigned_prices": prices,
+                "notice_document": notices.get(job_id),
+            }
+            child = RuntimeContext(values, context.wall_clock)
+            dispatcher.submit(
+                job_id,
+                lambda child=child: run_iteration(child),
+                emergency=bool(notices.get(job_id)),
+            )
+        context.values.update(price_cache=price_cache, last_reconcile=last_reconcile)
+        return True
+
     for job in jobs:
         job_id = job.get("job_id")
         current_region = job.get("region") or args.current_region
         if not job_id or not current_region:
+            continue
+
+        lifecycle = context.values.get("job_lifecycle")
+        if args.migrate and lifecycle is not None:
+            job = lifecycle.tick(job)
+            if job["state"] in {"COMPLETED", "FAILED"}:
+                continue
+        recovery = context.values.get("recovery_controller")
+        if args.migrate and recovery is not None and job.get("recovery_request"):
+            recovery.resolve(job)
             continue
 
         if job.get("state") and job.get("state") != "RUNNING":
@@ -889,11 +1020,13 @@ def run_iteration(context):
                     rate_limiter=rate_limiter,
                     registry=registry,
                     transport_for=_transport_for,
+                    readiness_guard=context.values.get("initial_readiness_guard"),
                     pending_attempt=_pending_attempt,
                     tele_attempt=_tele_attempt,
                     now=now,
                     log=log,
                     launch_handler=context.values.get("launch_handler"),
+                    resource_provider=context.values.get("resource_provider"),
                 )
                 continue
             continue
@@ -904,135 +1037,23 @@ def run_iteration(context):
         candidate_prices = {
             r: p["price"] for r, p in prices.items() if r != current_region
         }
-        interruption_risk = prices.get(current_region, {}).get(
-            "interruption_probability"
-        )
-        if interruption_risk is None:
-            log.warning(
-                "Job %s lacks interruption-risk evidence; skipping economics", job_id
-            )
-            continue
-
-        observation = None
-        if job.get("progress") is not None:
-            observation = WorkloadObservation(
-                job_id=job_id,
-                execution_epoch=execution_epoch,
-                progress=job.get("progress"),
-                checkpoint_size_bytes=job.get("checkpoint_size_bytes"),
-                checkpoint_duration_seconds=job.get("checkpoint_duration_seconds"),
-                cpu_utilization=job.get("cpu_utilization"),
-                memory_utilization=job.get("memory_utilization"),
-                observed_at=datetime.utcnow(),
-                observation_confidence=job.get("observation_confidence", 0.5),
-            )
-
-        workload_estimate = estimator.estimate(
-            job_id, execution_epoch, workload_type, observation
-        )
-
-        # PA-10: requirements come from the job's workload contract
-        # (spotctl admission), not a fixed fabrication.
-        requirements = _requirements_for_job(job, log)
-
-        # Candidate pools: registry definitions are authoritative;
-        # per-tick construction only fills gaps for unregistered
-        # regions, then persists them (never silently invents).
-        candidate_pools = {}
-        definitions = {}
-        for r, price in candidate_prices.items():
-            pool_id = f"pool-{r}-{instance_type}"
-            try:
-                definition = pool_store.get_pool(pool_id)["definition"]
-            except KeyError:
-                continue
-            if not re.fullmatch(
-                r"sha256:[0-9a-f]{64}", definition.get("runtime_artifact_digest") or ""
-            ):
-                continue
-            definitions[r] = definition
-            pool = CandidatePool(
-                pool_id=pool_id,
-                provider=definition.get("provider", "aws"),
-                account_id=definition.get("account_id", ""),
-                region=definition["region"],
-                availability_zone=definition.get("availability_zone", ""),
-                instance_type=definition["instance_type"],
-                architecture=definition.get("architecture", "x86_64"),
-                runtime_profile=PoolRuntimeProfile(
-                    artifact_digest=definition["runtime_artifact_digest"],
-                    architecture=definition.get("architecture", "x86_64"),
-                ),
-                capacity_profile=PoolCapacityProfile(
-                    max_instances=definition.get("max_instances", 1)
-                ),
-            )
-            pool.lifecycle = definition.get("lifecycle", "ACTIVE")
-            candidate_pools[r] = pool
-
-        # Telemetry-driven readiness (PA-9): worker-reported evidence
-        # when the job carries it; synthetic defaults otherwise,
-        # explicitly flagged. STALE telemetry degrades (invariant 4).
-        _tele_conf, _tele_artifact, _tele_synthetic = _telemetry_capacity_for_job(job)
-        if _tele_synthetic:
-            log.debug(
-                "Job %s readiness evidence is synthetic (no worker telemetry yet)",
-                job_id,
-            )
-        # Assess compatibility and readiness
-        compat_assessments = {}
-        ready_assessments = {}
-        for r, pool in candidate_pools.items():
-            compat = compatibility_engine.assess(requirements, pool)
-            compat_assessments[r] = compat
-
-            from orchestrator.readiness_evidence import readiness_arguments
-
-            provider = context.values.get("readiness_evidence_provider")
-            evidence = (
-                provider(pool.pool_id)
-                if provider
-                else definitions[r].get("readiness_evidence")
-            )
-            ready = readiness_engine.assess(
-                requirements, pool, **readiness_arguments(evidence)
-            )
-            ready_assessments[r] = ready
-
-        # Filter emergency-eligible pools
-        emergency_pools = [
-            r
-            for r in candidate_pools
-            if compat_assessments[r].status.value == "COMPATIBLE"
-            and ready_assessments[r].status.value == "READY"
-        ]
-
-        stay_analysis = evaluator.evaluate_stay(
-            current_price, workload_estimate, interruption_risk
-        )
-        candidate_analyses = []
-        for r in emergency_pools:
-            ca = evaluator.evaluate_candidate(
-                current_price,
-                prices[r]["price"],
-                workload_estimate,
-                interruption_risk,
-                checkpoint_size_bytes=workload_estimate.checkpoint_size_estimate_bytes,
-                checkpoint_duration_seconds=workload_estimate.checkpoint_duration_estimate_seconds,
-            )
-            ca.target_pool_id = r
-            candidate_analyses.append(ca)
-
         regime = MigrationRegime.ARBITRAGE
         _active_interruption = None
         if args.check_spot_flag:
             source_ip = job.get("public_ip")
-            if source_ip and _spot_flag_detected(source_ip, args.spot_flag_path, log):
+            if source_ip and (
+                context.values.get("notice_document")
+                or _spot_flag_detected(
+                    source_ip, args.spot_flag_path, log, _transport_for
+                )
+            ):
                 # Ingestion lane owns the event + deadline (§24.1, S21).
                 # Presence-without-content degrades to now() as
                 # effective_at; content carries the IMDS detected_at.
-                _flag_doc = _ingestion.read_spot_flag(
-                    source_ip, args.spot_flag_path, log
+                _flag_doc = context.values.get(
+                    "notice_document"
+                ) or _ingestion.read_spot_flag(
+                    source_ip, args.spot_flag_path, log, transport_for=_transport_for
                 )
                 if _flag_doc is None:
                     from datetime import timezone as _tz
@@ -1094,6 +1115,145 @@ def run_iteration(context):
                             _lag,
                         )
 
+        interruption_risk = prices.get(current_region, {}).get(
+            "interruption_probability"
+        )
+        if interruption_risk is None and regime != MigrationRegime.EMERGENCY:
+            log.warning(
+                "Job %s lacks interruption-risk evidence; skipping economics", job_id
+            )
+            continue
+
+        if interruption_risk is None:
+            interruption_risk = (
+                1.0  # confirmed interruption; never an economic estimate
+            )
+
+        observation = None
+        if job.get("progress") is not None:
+            observation = WorkloadObservation(
+                job_id=job_id,
+                execution_epoch=execution_epoch,
+                progress=job.get("progress"),
+                checkpoint_size_bytes=job.get("checkpoint_size_bytes"),
+                checkpoint_duration_seconds=job.get("checkpoint_duration_seconds"),
+                cpu_utilization=job.get("cpu_utilization"),
+                memory_utilization=job.get("memory_utilization"),
+                observed_at=datetime.fromisoformat(job["progress_observed_at"]).replace(
+                    tzinfo=None
+                )
+                if job.get("progress_observed_at")
+                else datetime.utcnow(),
+                observation_confidence=job.get("observation_confidence", 0.5),
+            )
+
+        workload_estimate = estimator.estimate(
+            job_id, execution_epoch, workload_type, observation
+        )
+
+        # PA-10: requirements come from the job's workload contract
+        # (spotctl admission), not a fixed fabrication.
+        requirements = _requirements_for_job(job, log)
+
+        # Candidate pools: registry definitions are authoritative;
+        # per-tick construction only fills gaps for unregistered
+        # regions, then persists them (never silently invents).
+        candidate_pools = {}
+        definitions = {}
+        for r, price in candidate_prices.items():
+            pool_id = f"pool-{r}-{instance_type}"
+            try:
+                definition = pool_store.get_pool(pool_id)["definition"]
+            except KeyError:
+                continue
+            if not re.fullmatch(
+                r"sha256:[0-9a-f]{64}", definition.get("runtime_artifact_digest") or ""
+            ):
+                continue
+            definitions[pool_id] = definition
+            from orchestrator.pool_facts import candidate_from_definition
+
+            pool = candidate_from_definition(
+                pool_id, definition, context.values.get("resource_provider")
+            )
+            pool.lifecycle = definition.get("lifecycle", "ACTIVE")
+            candidate_pools[pool_id] = pool
+
+        # Telemetry-driven readiness (PA-9): worker-reported evidence
+        # when the job carries it; synthetic defaults otherwise,
+        # explicitly flagged. STALE telemetry degrades (invariant 4).
+        _tele_conf, _tele_artifact, _tele_synthetic = _telemetry_capacity_for_job(job)
+        if _tele_synthetic:
+            log.debug(
+                "Job %s readiness evidence is synthetic (no worker telemetry yet)",
+                job_id,
+            )
+        # Assess compatibility and readiness
+        compat_assessments = {}
+        ready_assessments = {}
+        for r, pool in candidate_pools.items():
+            compat = compatibility_engine.assess(requirements, pool)
+            compat_assessments[r] = compat
+
+            from orchestrator.readiness_evidence import readiness_arguments
+
+            provider = context.values.get("readiness_evidence_provider")
+            evidence = (
+                provider(pool.pool_id)
+                if provider
+                else definitions[r].get("readiness_evidence")
+            )
+            ready = readiness_engine.assess(
+                requirements, pool, **readiness_arguments(evidence)
+            )
+            ready_assessments[r] = ready
+
+        # Filter emergency-eligible pools
+        emergency_pools = [
+            r
+            for r in candidate_pools
+            if compat_assessments[r].status.value == "COMPATIBLE"
+            and ready_assessments[r].status.value == "READY"
+        ]
+
+        stay_analysis = evaluator.evaluate_stay(
+            current_price, workload_estimate, interruption_risk
+        )
+        candidate_analyses = []
+        for r in emergency_pools:
+            if (
+                regime != MigrationRegime.EMERGENCY
+                and prices[candidate_pools[r].region].get("interruption_probability")
+                is None
+            ):
+                continue
+            ca = evaluator.evaluate_candidate(
+                current_price,
+                prices[candidate_pools[r].region]["price"],
+                workload_estimate,
+                prices[candidate_pools[r].region].get("interruption_probability", 1.0),
+                checkpoint_size_bytes=workload_estimate.checkpoint_size_estimate_bytes,
+                checkpoint_duration_seconds=workload_estimate.checkpoint_duration_estimate_seconds,
+                transfer_duration_seconds=definitions[r].get("transfer_seconds", 60.0),
+                provision_duration_seconds=definitions[r].get(
+                    "provision_seconds", 120.0
+                ),
+                restore_duration_seconds=definitions[r].get("restore_seconds", 60.0),
+                validation_duration_seconds=definitions[r].get(
+                    "validation_seconds", 15.0
+                ),
+                persist_duration_seconds=definitions[r].get("persist_seconds", 30.0),
+                fencing_duration_seconds=definitions[r].get("fencing_seconds", 30.0),
+                activation_duration_seconds=definitions[r].get(
+                    "activation_seconds", 10.0
+                ),
+                finalization_duration_seconds=definitions[r].get(
+                    "finalization_seconds", 10.0
+                ),
+            )
+            ca.target_pool_id = r
+            candidate_analyses.append(ca)
+
         # Hysteresis bookkeeping (ADR-006): streak of economically
         # favorable observations per job; reset when no saving candidate.
         try:
@@ -1138,7 +1298,9 @@ def run_iteration(context):
                             ],
                             cost_analysis=_ca_by_pool.get(r),
                             risk_analysis={
-                                "interruption_probability": interruption_risk
+                                "interruption_probability": prices[
+                                    candidate_pools[r].region
+                                ].get("interruption_probability")
                             },
                             topology={},
                             capacity_confidence=float(
@@ -1155,10 +1317,15 @@ def run_iteration(context):
                         )
                     )
                 _rec = placement_engine.rank(_placement_inputs, regime=regime.value)
-                _order = [rc.pool_id for rc in _rec.ranked_candidates]
+                _order = [
+                    rc.pool_id
+                    for rc in _rec.ranked_candidates
+                    if rc.eligibility.value == "ELIGIBLE"
+                ]
                 _order_set = set(_order)
-                emergency_pools = [r for r in _order if r in compat_assessments] + [
-                    r for r in emergency_pools if r not in _order_set
+                emergency_pools = [r for r in _order if r in compat_assessments]
+                candidate_analyses = [
+                    c for c in candidate_analyses if c.target_pool_id in emergency_pools
                 ]
                 candidate_analyses.sort(
                     key=lambda c: (
@@ -1175,12 +1342,11 @@ def run_iteration(context):
                         len(_rec.ranked_candidates),
                     )
                 else:
-                    log.warning(
-                        "Job %s placement selected none; keeping prior order", job_id
-                    )
+                    log.warning("Job %s placement selected no eligible target", job_id)
             except Exception as exc:
+                emergency_pools, candidate_analyses = [], []
                 log.warning(
-                    "Job %s placement ranking failed, keeping prior order: %s",
+                    "Job %s placement ranking failed; no target is eligible: %s",
                     job_id,
                     exc,
                 )
@@ -1229,7 +1395,7 @@ def run_iteration(context):
                     _detected_at,
                     _window,
                     current_region,
-                    emergency_pools[0],
+                    candidate_pools[emergency_pools[0]].region,
                     cfg.get("dynamodb_region"),
                     _baseline,
                 )
@@ -1416,7 +1582,7 @@ def run_iteration(context):
                 history.record_start(
                     plan,
                     decision,
-                    stay_analysis,
+                    _chosen_analysis,
                     feasibility if regime == MigrationRegime.EMERGENCY else None,
                 )
                 # S16 seam: admit the plan so crash recovery and the
@@ -1432,6 +1598,10 @@ def run_iteration(context):
                     )
 
                 executor = _wired_coordinator()
+                if context.values.get("execution_dispatcher") is not None:
+                    context.values["execution_dispatcher"].register_coordinator(
+                        job_id, executor
+                    )
                 execution_state = executor.execute_plan(plan, on_state_change)
                 for op in execution_state.operations:
                     duration = (
@@ -1491,7 +1661,7 @@ def run_iteration(context):
                             _successor.pid = job.get("pid")
                             _successor.source_host = job.get("public_ip")
                             history.record_start(
-                                _successor, decision, stay_analysis, None
+                                _successor, decision, _chosen_analysis, None
                             )
                             _admit_plan_to_store(plan_store, _successor, log)
                             _succ_state = executor.execute_plan(
@@ -1569,12 +1739,12 @@ def main():
     parser.add_argument(
         "--multi-job",
         action="store_true",
-        help="Enable multi-job mode (iterate over all PENDING/RUNNING jobs)",
+        help="Enable multi-job mode, including recovery and terminal cleanup",
     )
     parser.add_argument(
         "--states",
-        default="PENDING,RUNNING",
-        help="Comma-separated states to include in multi-job mode (default PENDING,RUNNING)",
+        default=None,
+        help="Optional comma-separated state filter; defaults to all operational states",
     )
     parser.add_argument(
         "--stuck-seconds",
@@ -1589,7 +1759,8 @@ def main():
     )
     parser.add_argument(
         "--check-spot-flag",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="Check worker for spot interruption flag and trigger emergency recovery",
     )
     parser.add_argument(
@@ -1648,7 +1819,15 @@ def main():
     )
 
     # Initialize V2 components
-    watcher = SpotPriceWatcher(regions=regions, instance_type=instance_type)
+    from orchestrator.risk_evidence import RiskEvidenceFile
+
+    watcher = SpotPriceWatcher(
+        regions=regions,
+        instance_type=instance_type,
+        risk_provider=RiskEvidenceFile(
+            os.getenv("RISK_EVIDENCE_FILE", "config/risk-evidence.json")
+        ),
+    )
 
     estimator = WorkloadEstimator(EstimatorConfig())
     compatibility_engine = CompatibilityEngine()
@@ -1769,7 +1948,7 @@ def main():
         from storage.config_store import ConfigStore
 
         config_store = ConfigStore(dynamodb_resource=dynamodb_resource)
-        config_store.publish("baseline", _base["runtime"]["engine_version"], _base)
+        config_store.publish("baseline", _base["runtime"]["baseline_version"], _base)
         placement_doc = yaml.safe_load(Path("config/placement_policy.yaml").read_text())
         config_store.publish("placement", placement_doc["version"], placement_doc)
     from storage.s3_manager import S3Manager
@@ -1790,6 +1969,7 @@ def main():
         max_spot_price=cfg.get("max_spot_price"),
         operation_store=operation_store,
         regions=regions,
+        lease_region=cfg["dynamodb_region"],
     )
     checkpoint_mgr = CheckpointManager(
         storage=checkpoint_storage, checkpoint_store=checkpoint_store
@@ -1815,10 +1995,19 @@ def main():
             load_definitions_file(_pools_file).items() if args.migrate else []
         ):
             try:
-                pool_store.put_pool(_pid, dict(_def), version=1)
+                try:
+                    current = pool_store.get_pool(_pid)
+                except KeyError:
+                    current = None
+                version = (
+                    1
+                    if current is None
+                    else current["version"] + int(current["definition"] != _def)
+                )
+                pool_store.put_pool(_pid, dict(_def), version=version)
                 _seeded_pool_ids.add(_pid)
-            except Exception:
-                continue
+            except Exception as exc:
+                raise RuntimeError(f"pool publication failed for {_pid}") from exc
         if _seeded_pool_ids:
             log.info(
                 "Pool store seeded with %d definitions from %s",
@@ -1826,7 +2015,7 @@ def main():
                 _pools_file,
             )
     except Exception as exc:
-        log.debug("Pool seed skipped: %s", exc)
+        raise RuntimeError("Unable to publish configured candidate pools") from exc
     log.info(
         "Pool store initialized: table=%s",
         getattr(pool_store, "table_name", "pool_registry"),
@@ -2045,6 +2234,7 @@ def main():
             snapshot_provider=_snapshot_provider,
             execution_context_sink=_publish_validation_context,
             pool_definition_provider=_pool_definition_for,
+            readiness_hook=lambda pool_id: live_readiness.require_ready(pool_id),
             operation_store=operation_store,
             actuation_guard=_cpr_lease.assert_fresh,
             activation_handler=target_worker.activate,
@@ -2060,10 +2250,29 @@ def main():
 
     # NOTE: only the `_wired_coordinator()` instance below executes plans;
     # a second plain instance here would be dead construction (vulture).
+    from orchestrator.infrastructure_monitor import InfrastructureMonitor
+
+    infrastructure_monitor = InfrastructureMonitor(registry, provisioner._client)
+
+    def _request_reconciliation(request):
+        _cpr_lease.assert_fresh()
+        job = registry.get(request.job_id)
+        if request.action_type == "SOURCE_MISSING" and job["state"] == "RUNNING":
+            registry.transition(
+                job["job_id"],
+                "RECOVERY_REQUIRED",
+                expected_version=job["version"],
+                expected_epoch=job["execution_epoch"],
+                recovery_reason=request.parameters,
+            )
+
     reconciliation = ReconciliationManager(
         registry=registry,
-        infrastructure_monitor=None,
+        infrastructure_monitor=infrastructure_monitor,
         cleanup_executor=cleanup,
+        plan_store=plan_store,
+        checkpoint_store=checkpoint_store,
+        remediation_callback=_request_reconciliation,
     )
     event_dispatcher.set_reconciliation_manager(reconciliation)
 
@@ -2086,6 +2295,7 @@ def main():
         _lease_store, owner=f"cpr-{_socket.gethostname()}-{os.getpid()}"
     )
     _coordinator = _wired_coordinator()
+
     def _resolve_operation_status(op_id):
         try:
             operation = operation_store.get(op_id)
@@ -2228,7 +2438,12 @@ def main():
     _pending_attempt: dict[str, float] = {}
     _tele_attempt: dict[str, float] = {}
 
-    health_server = start_health_server(port=args.health_port)
+    from orchestrator.health import ControllerHealth
+
+    health = ControllerHealth(_cpr_lease.assert_fresh if args.migrate else None)
+    health_server = start_health_server(
+        port=args.health_port, readiness_provider=health.report
+    )
     log.info(
         "Starting V2 orchestrator loop | multi_job=%s job=%s interval=%ss migrate=%s health_port=%s",
         args.multi_job,
@@ -2241,16 +2456,73 @@ def main():
     include_states = (
         [s.strip() for s in args.states.split(",") if s.strip()]
         if args.states
-        else ["PENDING", "RUNNING"]
+        else list(DEFAULT_JOB_STATES)
     )
 
     from orchestrator.runtime_context import RuntimeContext
     from orchestrator.worker_execution import WorkerExecution
 
     worker_execution = WorkerExecution(_transport_for, guard=_cpr_lease.assert_fresh)
+    from orchestrator.recovery_controller import RecoveryController
+    from storage.pool_reservations import PoolReservations
+
+    recovery_controller = RecoveryController(
+        registry,
+        plan_store,
+        operation_store,
+        PoolReservations(dynamodb_resource=dynamodb_resource),
+        checkpoint_store,
+        audit_store,
+        provisioner,
+        _wired_coordinator,
+        _cpr_lease.assert_fresh,
+    )
+    from orchestrator.maintenance import Maintenance
+
+    maintenance = Maintenance(
+        registry,
+        plan_store,
+        checkpoint_store,
+        checkpoint_storage,
+        cleanup,
+        recovery_controller.reservations,
+        _cpr_lease.assert_fresh,
+    )
+    from orchestrator.job_lifecycle import JobLifecycle, ResultPublisher
+    from orchestrator.pool_facts import InstanceCatalog
+    from orchestrator.live_readiness import LiveReadiness
+    from orchestrator.job_dispatcher import JobDispatcher, BackgroundMaintenance
+
+    background_maintenance = BackgroundMaintenance()
+    live_readiness = LiveReadiness(
+        pool_store,
+        provisioner._client,
+        _transport_for,
+        checkpoint_bucket,
+        checkpoint_kms,
+        cfg.get("key_name") or cfg.get("ssh_key_name"),
+    )
+    dispatcher = JobDispatcher(
+        workers=max(8, args.max_concurrent_migrations), emergency_workers=2
+    )
+    lifecycle = JobLifecycle(
+        registry,
+        _transport_for,
+        provisioner,
+        ResultPublisher(checkpoint_storage, _transport_for),
+        _cpr_lease.assert_fresh,
+    )
     context = RuntimeContext(
         {
             "launch_handler": worker_execution.launch,
+            "job_lifecycle": lifecycle,
+            "recovery_controller": recovery_controller,
+            "maintenance": maintenance,
+            "resource_provider": InstanceCatalog(provisioner._client),
+            "readiness_evidence_provider": live_readiness,
+            "initial_readiness_guard": live_readiness.require_ready,
+            "dispatcher": dispatcher,
+            "background_maintenance": background_maintenance,
             "emergency_rate_limiter": TokenBucketRateLimiter(
                 max_per_hour=120,
                 max_concurrent=args.max_concurrent_migrations,
@@ -2301,10 +2573,45 @@ def main():
     )
     if args.migrate:
         _cpr_lease.start()
+        live_readiness.start()
     try:
-        while run_iteration(context):
-            time.sleep(args.interval)
+        while True:
+            try:
+                if not run_iteration(context):
+                    break
+                backlog = {
+                    state: len(registry.list_by_state(state))
+                    for state in ("RECOVERY_REQUIRED", "RECONCILIATION_REQUIRED")
+                }
+                backlog["worker_cleanup"] = sum(
+                    not j.get("worker_cleanup_complete") and bool(j.get("instance_id"))
+                    for state in ("COMPLETED", "FAILED")
+                    for j in registry.list_by_state(state)
+                )
+                backlog["migration_cleanup"] = sum(
+                    bool(p.get("execution_context", {}).get("cleanup_deferred"))
+                    for p in plan_store._docs.all()
+                )
+                backlog["infrastructure_probe"] = int(
+                    infrastructure_monitor.error is not None
+                )
+                backlog["maintenance_error"] = int(
+                    background_maintenance.error is not None
+                )
+                backlog["stale_workers"] = sum(
+                    job.get("worker_telemetry", {}).get("liveness")
+                    in {"UNKNOWN", "STALE", "MISSING"}
+                    for job in registry.list_by_state("RUNNING")
+                )
+                health.tick(backlog=backlog, job_errors=dispatcher.errors)
+            except Exception as exc:
+                health.tick(error=str(exc))
+                log.exception("Controller iteration failed")
+            time.sleep(min(args.interval, 5))
     finally:
+        live_readiness.close()
+        dispatcher.close()
+        background_maintenance.close()
         if args.migrate:
             _cpr_lease.release()
         health_server.shutdown()

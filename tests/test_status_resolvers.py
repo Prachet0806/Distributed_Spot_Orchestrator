@@ -21,6 +21,7 @@ def test_dump_completion_marker_reconstructs_checkpoint_and_metadata(tmp_path):
             "job_id": "job",
             "step_name": "checkpointing",
             "source_host": "source",
+            "execution_epoch": 3,
         },
     )
     checkpoint_id = "chk-" + issued["operation_id"]
@@ -49,6 +50,7 @@ def test_dump_completion_marker_reconstructs_checkpoint_and_metadata(tmp_path):
     report = manager.get_operation_status(issued["operation_id"])
     assert report["state"] == "SUCCEEDED"
     assert report["result"].checkpoint_id == checkpoint_id
+    assert report["result"].execution_epoch == 3
     assert Path(store.get(checkpoint_id)["local_path"]).is_dir()
 
 

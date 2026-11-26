@@ -1,4 +1,4 @@
-# orchestrator/validator_probes.py — production L1/L2 probes (Track C2).
+# orchestrator/validator_probes.py — production L1/L2 probes.
 """Transport-backed validator probes requiring explicit execution evidence.
 
 Both probes are pure over injected collaborators (no AWS calls) and work
@@ -18,7 +18,7 @@ the Coordinator's `execution_context_sink` (Sprint 2); without context —
 or without an SSH-reachable host — probes report inconclusive, never
 stub-pass (I7/I15). NOTE (live backlog): the sink currently publishes the
 provisioner `instance_id` as `target_host`; instance-id → IP resolution
-(EC2 describe) lands with the live provisioner path (Track A5/C2).
+(EC2 describe) is qualified with the live provisioner path (roadmap M5).
 """
 
 from __future__ import annotations

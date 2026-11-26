@@ -80,6 +80,16 @@ class CleanupExecutor:
             self._terminate_target_instance(target)
             completed.append("target_instance")
 
+        if outcome == "SUCCESS" and getattr(plan, "source_instance_id", ""):
+            if plan.source_instance_id == target:
+                raise ValueError("refusing to retire the active target")
+            # Called only after verified activation. Re-check cloud ownership
+            # tags, including on a controller restarted after activation.
+            self.provisioner.terminate_owned(
+                plan.source_instance_id, plan.source_region, plan.job_id
+            )
+            completed.append("source_instance")
+
         return completed
 
     def cleanup_orphan(self, resource_id: str, resource_type: str = "instance") -> bool:

@@ -12,8 +12,10 @@ def validate_job_record(record):
         raise ValueError(f"V2 job record missing fields: {', '.join(sorted(missing))}")
     if not record["job_id"] or record["state"] not in JOB_TRANSITIONS:
         raise ValueError("Unsupported job identity or lifecycle state")
-    if record.get("engine_version", "v2") != "v2":
-        raise ValueError("Only V2 execution records are supported")
+    if "engine_version" in record:
+        raise ValueError(
+            "Only V2 execution records are supported; engine selection metadata is retired"
+        )
     for key in ("version", "execution_epoch"):
         value = record[key]
         if (

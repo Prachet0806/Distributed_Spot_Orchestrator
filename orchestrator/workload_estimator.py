@@ -1,4 +1,5 @@
 import logging
+import math
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -59,14 +60,24 @@ class WorkloadEstimator:
         if observation is None:
             return self._conservative_estimate(job_id, execution_epoch, workload_type)
 
-        self._record_observation(job_id, observation)
-
         if (
             observation.progress is None
+            or not math.isfinite(observation.progress)
+            or not 0 <= observation.progress <= 1
+            or observation.execution_epoch != execution_epoch
             or observation.observation_confidence
             < self.config.min_confidence_for_estimate
         ):
             return self._conservative_estimate(job_id, execution_epoch, workload_type)
+
+        history = self._observation_history.get(job_id, [])
+        if (
+            history
+            and history[-1].execution_epoch == execution_epoch
+            and observation.observed_at <= history[-1].observed_at
+        ):
+            return self._conservative_estimate(job_id, execution_epoch, workload_type)
+        self._record_observation(job_id, observation)
 
         remaining_runtime = self._predict_remaining_runtime(
             workload_type, observation.progress, observation
@@ -195,8 +206,17 @@ class WorkloadEstimator:
         )
 
     def _record_observation(self, job_id: str, observation: WorkloadObservation):
-        if job_id not in self._observation_history:
-            self._observation_history[job_id] = []
+        history = self._observation_history.setdefault(job_id, [])
+        if history and history[-1].execution_epoch != observation.execution_epoch:
+            history.clear()
+        if (
+            history
+            and observation.observed_at.timestamp()
+            <= history[-1].observed_at.timestamp()
+        ):
+            return
+        if history and observation.progress < history[-1].progress:
+            history.clear()
         self._observation_history[job_id].append(observation)
         if len(self._observation_history[job_id]) > 50:
             self._observation_history[job_id].pop(0)
