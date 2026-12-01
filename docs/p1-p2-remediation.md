@@ -1,9 +1,11 @@
 # P1/P2 remediation ledger
 
-Updated 2026-11-25. Changes are in the working tree; no deployment is implied.
+Finding implementation ledger, originally recorded 2026-11-25. Changes are in
+the working tree; no deployment is implied. Current release status is in the
+[checkpoint tracker](mvp-completion-checkpoints.md) and [CP1–CP3 evidence](cp1-cp3-local-acceptance.md).
 The original audit has 11 P1, 13 P2 and 2 P3 findings. The table records code
-remediation separately from release qualification. **F07's code/runtime defects
-are fixed locally; native-image and AWS qualification remain open.**
+remediation separately from release qualification. F07 is qualified for the
+declared native profile; deployed AMI and AWS qualification remain open.
 
 | Finding | Severity | Implemented change / code evidence | Verification and remaining boundary |
 |---|---|---|---|
@@ -11,9 +13,9 @@ are fixed locally; native-image and AWS qualification remain open.**
 | F02 — Region/pool identity mismatch | P1 | `main.py`: canonical pool identity through compatibility, placement, costs, policy, plan and provisioner | Full iteration selects canonical target and persists its economics |
 | F03 — CPU and disk facts wrong | P1 | `pool_facts.py`, `candidate_compatibility.py`, `instance_manager.py`: EC2 instance catalog, explicit volume capacity, unknown facts fail closed, configured encrypted root volume | Realistic multi-CPU/memory/storage regression; live actual launch/volume check remains M5 |
 | F04 — Readiness expires with no producer | P1 | `live_readiness.py`, `worker/readiness_probe.py`: recurring canary/runtime/CRIU/encrypted-storage checks, subnet/profile/type matching, AWS dry run and placement-score evidence; initial and execution gates consume fresh evidence | Expiry, refresh, runtime and lifecycle regression; real provider permission/readiness checks remain M5 |
-| F05 — No completion/results/cancel journey | P1 | `job_runner.py`, `job_lifecycle.py`, `spotctl.py`: ongoing telemetry, normalized example progress, identity-bound terminal receipt, encrypted stdout artifact, verified download, cancellation, retryable worker retirement | Receipt identity, fast completion, upload-before-retirement, progress, cancellation and retry tests; full privileged Linux/AWS journeys remain M2/M5 |
+| F05 — No completion/results/cancel journey | P1 | `job_runner.py`, `job_lifecycle.py`, `spotctl.py`: ongoing telemetry, normalized example progress, identity-bound terminal receipt, encrypted stdout artifact, verified download, cancellation, retryable worker retirement | Local native/runtime and CLI journeys passed at CP2; deployed AWS behavior remains CP6 |
 | F06 — Wrong lease region | P1 | `worker_bootstrap.py`, `provisioner.py`, Terraform userdata: controller-home lease region is explicit and required | Cross-region bootstrap test; deployed cross-region lease drill M5 |
-| **F07 — Real restore not qualified** | **P1 locally remediated; qualification open** | CRIU 4.2 pinned at dump/restore, boot and readiness; in-flight atomic progress/heartbeat/READY files transferred with ownership; lab snapshot units corrected | Real WSL2 migration and final output equivalence pass. See `local-runtime-qualification.md`; native image and live AWS remain gates |
+| **F07 — Real restore qualification** | **Locally qualified for declared profile** | CRIU 4.2 pinned at dump/restore, boot and readiness; in-flight atomic progress/heartbeat/READY files transferred with ownership; lab snapshot units corrected | Native Ubuntu guest: 10/10 migrations with matching output and ownership for one pinned profile. Deployed AMI/live AWS remain CP6 gates; see [acceptance evidence](cp1-cp3-local-acceptance.md) |
 | F08 — Emergency plan omits phases | P1 | `migration_planner.py`: canonical duration names, checkpoint/persist/provision/transfer/restore/fence/validate/activate/finalize phases retained even with unknown estimates; DAG duration mapping corrected | Planner/feasibility/step execution tests; unknown duration cannot create a false zero-time success |
 | F09 — Recovery ends at quarantine | P1 | `recovery_controller.py`, `infrastructure_monitor.py`, `plan_store.py`, `main.py`: operation-to-step linkage, EC2 observation, explicit receipt-gated resume-source/finalize-target/fail commands; committed recovery cleanup is resumable | Hash tampering, fence-issued rollback denial, forward revalidation and crash-after-recovery-commit tests. Arbitrary automatic phase replay remains outside MVP |
 | F10 — Source EC2 never retired | P1 | `cleanup_executor.py`, `provisioner.py`, `maintenance.py`: retire only after verified target activation; rediscover ownership by job/managed tags; wait for termination; retry deferred cleanup | Ownership-tag rejection, termination waiter and cleanup ordering tests; real EC2 cleanup remains M5 |
@@ -32,7 +34,7 @@ are fixed locally; native-image and AWS qualification remain open.**
 | F23 — Health always green | P2 | `health.py`, `main.py`: initialization, lease, loop age, job errors, recovery and cleanup backlog govern `/health` and `/ready`; `/live` reports liveness only | HTTP 503→200 regression plus lease/staleness/backlog tests |
 | F24 — Optional demo still creates invalid SG | P2 | `infra/aws/networking.tf`, `main.tf`, `outputs.tf`: SG count and references conditional on demo worker flag | Terraform validate and tracked-file format checks; no apply performed |
 
-## Validation record
+## Historical validation record — 2026-11-25
 
 Verification completed on 2026-11-25 using the project Python 3.12 environment:
 
@@ -62,14 +64,8 @@ The tracked Terraform files are checked separately. P3 F25/F26 were not part
 of the requested severity scope; historical comments/documents should be read
 with the dated status update and current roadmap.
 
-## Remaining release blockers
+## Current release gates
 
-1. F07 qualification: repeat the successful real WSL2 restore/output/ownership
-   proof on the supported native image. WSL2 is not EC2 image qualification.
-2. Qualify the new production paths together with real privilege boundaries,
-   boot image, operator CLI, crash drills and performance (M1–M4).
-3. Run **live AWS acceptance as the final MVP step (M5)**, including cross-region
-   ownership, provider denial/lost-response cases, source retirement, retention,
-   billed economics, soak and teardown.
-
-See [the concrete delivery roadmap](mvp-and-product-roadmap.md).
+CP1–CP3 passed locally. CP4 performance/endurance and CP5 release freeze remain;
+CP6 is final live AWS acceptance. See the [checkpoint tracker](mvp-completion-checkpoints.md)
+for current gates and the [roadmap](mvp-and-product-roadmap.md) for the AWS matrix.

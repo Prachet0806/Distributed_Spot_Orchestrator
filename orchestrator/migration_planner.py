@@ -288,6 +288,8 @@ class MigrationPlanner:
         import hashlib
         import json
 
+        from storage.backend import decode, encode
+
         canonical = {
             "plan_id": plan.plan_id,
             "job_id": plan.job_id,
@@ -328,7 +330,7 @@ class MigrationPlanner:
             ],
         }
         return hashlib.sha256(
-            json.dumps(canonical, sort_keys=True, default=str).encode()
+            json.dumps(decode(encode(canonical)), sort_keys=True, default=str).encode()
         ).hexdigest()
 
     def to_v2_dag(

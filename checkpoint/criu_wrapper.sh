@@ -79,7 +79,7 @@ case "$CMD" in
     : > "$DIR/appstate/ownership.tsv"
     shopt -s nullglob
     TEMP_FILES=("$WORKSPACE_ROOT"/.progress-*.tmp "$WORKSPACE_ROOT"/heartbeat.json.* "$WORKSPACE_ROOT"/READY.* "$WORKSPACE_ROOT"/completion.json.*)
-    for FILE in workload.py workload.log progress.json execution.json launch.json "${TEMP_FILES[@]##*/}"; do
+    for FILE in workload.py workload.log progress.json execution.json launch.json completion.json "${TEMP_FILES[@]##*/}"; do
       [[ "$FILE" != */* ]] || FILE="${FILE##*/}"
       if [ -f "$WORKSPACE_ROOT/$FILE" ]; then
         cp --no-dereference --preserve=mode,ownership "$WORKSPACE_ROOT/$FILE" "$DIR/appstate/$FILE" || exit 3
@@ -96,7 +96,7 @@ case "$CMD" in
     [ -f "$DIR/appstate/ownership.tsv" ] || { echo "appstate ownership is missing" >&2; exit 4; }
     while read -r FILE FILE_UID FILE_GID FILE_MODE; do
       case "$FILE" in
-        workload.py|workload.log|progress.json|execution.json|launch.json) ;;
+        workload.py|workload.log|progress.json|execution.json|launch.json|completion.json) ;;
         *)
           if ! [[ "$FILE" =~ ^(\.progress-[A-Za-z0-9_-]+\.tmp|(heartbeat\.json|READY|completion\.json)\.[A-Za-z0-9_-]+)$ ]]; then
             echo "invalid appstate file" >&2; exit 4

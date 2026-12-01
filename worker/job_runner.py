@@ -197,9 +197,37 @@ def main():
                 os.dup2(sink, 2)
             finally:
                 os.close(sink)
-        write_json(Path(WORKSPACE_ROOT) / "completion.json", receipt)
+        if "WORKLOAD_COMPLETION_FD" in os.environ:
+            from worker.completion_reserve import publish_completion
+
+            publish_completion(receipt, int(os.environ["WORKLOAD_COMPLETION_FD"]))
+        else:
+            write_json(Path(WORKSPACE_ROOT) / "completion.json", receipt)
     return result
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException as exc:
+        # READY/progress initialization can fail before main's workload try/
+        # finally (for example after an inode quota is exhausted). Preserve a
+        # terminal receipt in that case as well. Never overwrite one already
+        # emitted by the normal finalizer.
+        if "WORKLOAD_COMPLETION_FD" in os.environ:
+            from worker.completion_reserve import RECEIPT_BYTES, publish_completion
+
+            descriptor = int(os.environ["WORKLOAD_COMPLETION_FD"])
+            try:
+                json.loads(os.pread(descriptor, RECEIPT_BYTES, 0))
+            except ValueError:
+                receipt = _heartbeat_payload()
+                receipt.pop("workload", None)
+                receipt.update(
+                    schema="completion/v1",
+                    state="FAILED",
+                    result=None,
+                    error=f"Startup failed: {type(exc).__name__}: {exc}"[:4096],
+                )
+                publish_completion(receipt, descriptor)
+        raise

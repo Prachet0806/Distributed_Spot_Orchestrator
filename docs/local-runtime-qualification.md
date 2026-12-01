@@ -1,5 +1,9 @@
 # Local CRIU qualification — 2026-11-25
 
+Historical WSL record. [CP1–CP3 native qualification, 2026-12-01](cp1-cp3-local-acceptance.md)
+now adds ten hardened native migrations for the pinned fixture, aggregate
+quotas and actual UID/filesystem/network checks. AWS acceptance remains unrun.
+
 The original F07 crash was reproduced using CRIU 3.16.1 on Ubuntu 22.04,
 glibc 2.35 and WSL2 kernel `6.6.87.2-microsoft-standard-WSL2`. Dump/transfer
 passed, restore died with SIGSEGV, and the original source resumed safely.

@@ -212,6 +212,24 @@ def _unknown_ops(out):
     return [o for o in out.operations if o.status == "UNKNOWN"]
 
 
+@pytest.mark.parametrize("proof", [True, False, None])
+def test_lost_fence_response_requires_explicit_death_proof(tmp_path, proof):
+    coordinator, calls = _coordinator(_registry(tmp_path))
+    attempts = []
+
+    def terminate(_):
+        attempts.append("terminate")
+        raise ConnectionError("response lost after signal")
+
+    coordinator._fence_terminate = terminate
+    coordinator._fence_verify = lambda _: proof
+    outcome = coordinator.execute_plan(_plan())
+    assert attempts == ["terminate"]
+    assert (outcome.current_state == MigrationState.SUCCESS) == (proof is True)
+    if proof is not True:
+        assert not outcome.fencing_confirmed
+
+
 def test_returned_unknown_is_probed_without_reissuing(tmp_path):
     coordinator, _ = _coordinator(_registry(tmp_path))
     calls = []

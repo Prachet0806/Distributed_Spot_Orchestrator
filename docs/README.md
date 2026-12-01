@@ -16,10 +16,11 @@
 ## Delivery and operations
 
 - [MVP and product roadmap](mvp-and-product-roadmap.md)
+- [MVP completion score and checkpoints](mvp-completion-checkpoints.md)
+- [CP1–CP3 native local acceptance](cp1-cp3-local-acceptance.md)
 - [P1/P2 remediation ledger](p1-p2-remediation.md)
 - [Operating the pilot](operating-the-pilot.md)
-- [Local runtime qualification](local-runtime-qualification.md)
-- [CLI, resource limits and response-loss qualification](local-cli-and-response-loss.md)
+- [Historical WSL runtime investigation](local-runtime-qualification.md) — diagnostic chronology; current native evidence is in the acceptance report.
 - [Test catalogue](test-catalogue.md)
 - [Telemetry contract](telemetry-contract.md)
 - [AWS Terraform guide](../infra/aws/README.md)

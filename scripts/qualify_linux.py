@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=10)
     parser.add_argument("--output", default="lab-results/linux-qualification")
+    parser.add_argument("--hardened", action="store_true")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -35,6 +37,8 @@ def main():
                         str(Path(__file__).with_name("linux_lab.py")),
                         "--output",
                         str(directory),
+                        *(["--hardened"] if args.hardened else []),
+                        *(["--cli"] if args.hardened else []),
                     ],
                     stdout=log,
                     stderr=subprocess.STDOUT,
@@ -44,10 +48,12 @@ def main():
             passed = (
                 result.returncode == 0
                 and evidence.get("final_output_equivalent") is True
+                and (not args.hardened or evidence.get("hardened") is True)
             )
             report["runs"].append(
                 {"run": index + 1, "passed": passed, "evidence": evidence}
             )
+            os.sync()
             print(f"Run {index + 1}: {'PASS' if passed else 'FAIL'}", flush=True)
             if not passed:
                 return 1
@@ -55,6 +61,7 @@ def main():
         return 0
     finally:
         (output / "qualification.json").write_text(json.dumps(report, indent=2))
+        os.sync()
 
 
 if __name__ == "__main__":

@@ -1,24 +1,28 @@
 # MVP and product delivery roadmap
 
-Updated 2026-11-26. This is the delivery plan following the F01–F26 audit.
+Updated 2026-12-01. This is the delivery plan following the F01–F26 audit.
 It supersedes older sprint completion claims when they disagree with the
 evidence recorded here. A local test pass is implementation evidence; it is
 not a successful CRIU migration, AWS qualification, or a demonstrated saving.
 
 ## Current release decision
 
-**Not ready to release as an MVP.** All 24 audited P1/P2 findings now have
-implementation changes. The F07 restore defects are fixed and real WSL2
-migrations complete with equivalent final output; native image qualification
-remains open. See [local runtime evidence](local-runtime-qualification.md).
+**Current acceptance estimate: 80% complete, 20% remaining.** Pre-AWS work is
+approximately 94% complete. **CP1–CP3 passed locally**, with fixed aggregate
+storage quotas, CLI recovery, eight response-loss drills and ten native hardened
+migrations. See the [acceptance report](cp1-cp3-local-acceptance.md).
+The [weighted score and six checkpoints](mvp-completion-checkpoints.md)
+are the current progress baseline and remaining-effort estimate. They supersede
+older historical percentages and estimates; AWS remains the final checkpoint.
+
+**Not ready to release as an MVP.** All 24 audited P1/P2 findings have
+implementation changes. The F07 restore defects are fixed. Native offline qualification
+now passes for the declared fixture/runtime pair; deployed AMI qualification
+remains in final AWS acceptance. See [local runtime evidence](local-runtime-qualification.md).
 Live AWS deployment/testing remains the final acceptance step, M5.
 
-The prior audit estimated **47.75% MVP completion** and approximately **35%
-product completion**. Those are pre-remediation estimates, not updated release
-scores. **24/24 (100%) of the audited P1/P2 items have implementation changes**;
-that percentage measures remediation coverage, not product completion. Re-score
-the modules against milestone acceptance evidence after M2 and M5; do not count
-an implementation-only fix as a cloud-qualified capability.
+Implementation fixes do not establish cloud qualification; release status is
+based on the checkpoint acceptance evidence.
 
 ## Bounded MVP definition
 
@@ -39,47 +43,11 @@ operated manually; it must not be sold as unattended general-purpose compute.
 
 ## Ordered milestones to MVP
 
-### Local continuation status, 2026-11-25
-
-The [2026-11-26 local acceptance report](local-acceptance-2026-11-26.md)
-adds real coordinator process-kill drills with durable emulated services,
-ten-job scheduling measurements and paired real CRIU completion benchmarks.
-It records their limits and the remaining gates; AWS remains the final step.
-
-The [CLI, resource-limit and response-loss continuation](local-cli-and-response-loss.md)
-adds subprocess CLI journeys, a 64 MiB hard per-file limit, disk admission
-checks, and successful real dump/restore response-loss recovery. Aggregate
-filesystem quotas and the full recovery/fault matrix remain open.
-
-| Gate | Current evidence | Remaining acceptance |
-|---|---|---|
-| M0 | Full application regression suite passes; CRIU version and atomic-file fixes added | No known unaddressed audited code defect; qualification is separate |
-| M1 | Real CRIU 4.2 restore, containment, source fencing, epoch-1 completion and exact fixture result comparison on WSL2; repeat harness and pinned build recipe | Native supported image, additional workload pairs and representative completion-overhead measurement |
-| M2 | Existing local lifecycle/recovery/restart regressions plus real restored-job completion | Exhaustive controller-kill/response-loss matrix and integrated CLI journeys on the qualified image |
-| M3 | Concurrent emergency dispatch and health/cleanup regressions | Measured ten-job/two-interruption load, disk/output enforcement and sustained retention budgets, calibrated risk input |
-| M4 | Dependency locks, runtime evidence, source-hash manifest generator and AWS acceptance matrix | Freeze after M1–M3; independent runbook exercise; account, spend and teardown envelope |
-| M5 | NOT RUN | Final live AWS matrix, soak, actual economics and teardown |
-
-The remaining rows include local engineering work; they must not be silently
-relabelled as AWS-only blockers. The restore fix does not close all M1–M4 gates.
-
-Estimates below are planning ranges for one engineer familiar with this code,
-not commitments. They exclude waiting for hardware, account access, and design
-partner scheduling. Complete each exit gate before declaring the next gate done.
-
-| Gate | Dependencies / owner | Concrete deliverables | Acceptance evidence | Planning range |
-|---|---|---|---|---|
-| M0 — Remediate audited code | Audit; backend owner | F01–F06 and F08–F24 implementation, regression coverage, CLI recovery/results/cancel, operational documentation | Full local suite, changed-file lint, tracked Terraform format and validation; no new P1/P2 regression | This change; verification recorded in the remediation ledger |
-| M1 — Qualify the supported runtime on native Linux | M0; runtime owner; native Linux host with root/CRIU/SSH | Reproduce and diagnose F07; pin a working kernel, Python patch version, CRIU build, control-tree digest, workload allowlist and base image; fix any restore defects discovered | Real source/target lab completes dump → durable publish → transfer → restore → fence → validate → activate → increasing progress; final output matches baseline; repeat at least 10 times per supported workload/image pair; archive kernel/CRIU logs and failures | 5–10 engineering days; uncertainty remains until F07 is reproduced |
-| M2 — Close offline operator journeys and failure cases | M1; backend/runtime owner | Exercise the real CLI and production loop together on the qualified Linux runtime; short completion, workload exception, cancellation before/after launch, progress expiry, stale identity, results download, operator recovery, cleanup retry | Kill/restart controller at every migration phase and after each external action before its receipt; unresolved effects quarantine; pre-fence source resume is verified; post-fence source resume is rejected; repeated requests do not create duplicate workers; all supported journeys finish without hand-editing DynamoDB | 4–7 days |
-| M3 — Operational and performance acceptance | M2; platform owner | Structured alerts, recovery/cleanup dashboards, retention policy, support runbooks, measured per-phase timing and calibrated hourly risk evidence, bounded job/output/disk limits, reproducible release packaging | Ten concurrent jobs including two overlapping interruptions; at qualified scale P95 notice-to-dispatch ≤5s and maximum ≤10s; long cleanup cannot block dispatch; source rollback and target activation identity checked; lease loss blocks actuation; corruption/KMS/SSH/transport denial drills; sustained disk/log retention stays within the documented budget | 4–7 days |
-| M4 — Freeze the AWS release candidate and acceptance packet | M1–M3; release/platform owner | Exact commit and dirty-diff digest (or clean release commit), locked dependencies, runtime manifests, region pool templates, Terraform plan procedure, permissions matrix, AWS test script/checklist, budget and teardown inventory | Repeat offline release checks at the frozen revision; all previous P1/P2 code failures closed; native Linux output equivalence and the ADR-022 P95 ≤20% completion-overhead gate pass on representative jobs; runbooks exercised by someone other than the author; account/region/instance/spend envelope explicitly recorded | 2–3 days |
-| **M5 — FINAL MVP STEP: live AWS acceptance** | **All M0–M4 gates; dedicated AWS test account; platform/release owner** | **Deploy the reviewed candidate, bake/copy the qualified AMI, establish real pool canaries, execute the acceptance matrix below, collect billing and teardown evidence, then sign off the MVP** | **Every matrix row passes at the same release revision; no unresolved P1/P2 issue; no orphan billable worker/volume; live result equivalence and measured economics pass. Any failure returns to its earlier milestone, followed by a new complete M5 run.** | **3–5 engineering days plus billing visibility and a 24-hour soak** |
-
-An indicative remaining engineering range is **18–32 days**, with M1 the
-largest uncertainty. AWS is the final MVP acceptance gate, not a substitute
-for the missing native runtime proof. Account preparation can be scheduled
-in parallel, but live deployment/testing belongs to M5.
+Current weighted progress, evidence and exit criteria are maintained in the
+[completion checkpoint tracker](mvp-completion-checkpoints.md). CP1–CP3 have
+passed locally; CP4 performance/endurance and CP5 release freeze remain before
+CP6/M5 live AWS acceptance. That tracker is the sole source for current
+completion and remaining-effort estimates.
 
 ### M5 live AWS acceptance matrix
 

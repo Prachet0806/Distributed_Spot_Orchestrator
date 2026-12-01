@@ -78,7 +78,11 @@ class WorkerExecution:
                 "process_start": state.target_process_start,
                 "lease": self.lease_proof(),
             }
-            result = self.controller_channel_factory(state.target_host)(command)
+            try:
+                result = self.controller_channel_factory(state.target_host)(command)
+            except Exception:
+                self._confirm_heartbeat(state, started)
+                return {"accepted": True, "resolved_by": "execution_receipt"}
             if not result.get("accepted"):
                 raise RuntimeError("worker refused target activation")
             self._confirm_heartbeat(state, started)
@@ -96,13 +100,17 @@ class WorkerExecution:
             path.write_text(json.dumps(identity))
             remote = self.workspace + "/execution.pending.json"
             transport.send_file(path, remote)
-        result = transport.run_command(
-            f"sudo -n mv {shlex.quote(remote)} {shlex.quote(self.workspace + '/execution.json')} && "
-            f"cd {shlex.quote(self.workspace)} && sudo -n python3 -I "
-            f"/opt/spot-worker-control/control_entry.py process-control activate "
-            f"--pid {int(state.target_pid)} --start {shlex.quote(state.target_process_start)}",
-            timeout=30,
-        )
+        try:
+            result = transport.run_command(
+                f"sudo -n mv {shlex.quote(remote)} {shlex.quote(self.workspace + '/execution.json')} && "
+                f"cd {shlex.quote(self.workspace)} && sudo -n python3 -I "
+                f"/opt/spot-worker-control/control_entry.py process-control activate "
+                f"--pid {int(state.target_pid)} --start {shlex.quote(state.target_process_start)}",
+                timeout=30,
+            )
+        except Exception:
+            self._confirm_heartbeat(state, started)
+            return {"accepted": True, "resolved_by": "execution_receipt"}
         if result["returncode"] != 0:
             raise RuntimeError("activation outcome uncertain")
         self._confirm_heartbeat(state, started)

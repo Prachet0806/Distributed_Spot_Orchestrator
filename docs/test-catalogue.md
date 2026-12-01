@@ -34,8 +34,8 @@ EC2, S3 and worker-image behavior require the live acceptance gate in the
 | S06 | Fencing failure → `RECONCILIATION_REQUIRED`, no inferred success | done | `tests/test_execution_kernel.py` |
 | S07 | Split-brain / ownership conflict → gate, no auto-choice | partial | gate unit done (`tests/test_correctness.py`); integrated live drill remains in M5 |
 | S08 | UNKNOWN provisioning outcome → resolve, never blind retry | done (emulated) | probe resolution without blind retry (`tests/test_outcome_resolution.py`); live provider-query path scheduled |
-| S09 | CPR crash at every migration state → resume, RPO 0 | done (emulated) | 10-state frontier matrix + UNKNOWN variants (`tests/test_bootstrap_drills.py`); startup wiring in `main.py`; controller-kill acceptance remains M2 and live AWS proof remains M5 |
-| S10 | CPR crash mid-FENCING → matrix outcome | done (emulated) | fence-adjacent unknowns gate on reconciliation, never inferred; integrated crash/response-loss acceptance remains M2/M5 |
+| S09 | CPR crash at every migration state → resume, RPO 0 | done locally; AWS pending | 10-state frontier matrix + UNKNOWN variants (`tests/test_bootstrap_drills.py`); 18/18 coordinator crash cases passed in local suite; provider-backed crash proof remains CP6 |
+| S10 | CPR crash mid-FENCING → matrix outcome | done locally; AWS pending | fence-adjacent unknowns gate on reconciliation; CP2 completed 8/8 local real-runtime response-loss boundaries; provider-backed proof remains CP6 |
 | S11 | Fault-inject after FENCING-start → no rollback action | done (emulated) | no-abort transition + action-level test (no cleanup, no target terminate, single fence sequence; `tests/test_execution_kernel.py::test_no_rollback_action_after_fencing_start`) |
 | S12 | Orphan/stale/dangling sweep findings | done | `tests/test_correctness.py` |
 | S13 | Fencing-matrix rows 4–6 refuse to auto-resolve | partial | gate units done; matrix procedure planned |
@@ -56,7 +56,7 @@ EC2, S3 and worker-image behavior require the live acceptance gate in the
 
 | Invariant | Vehicle | Status |
 |---|---|---|
-| Controller crash does not imply workload failure | S09 | done (emulated); M2/M5 crash acceptance remains |
+| Controller crash does not imply workload failure | S09 | local CP2 crash/recovery acceptance passed; provider-backed proof remains CP6 |
 | At most one active migration per job | `test_transition_stores.py` (registry guard) | done |
 | Fencing is irreversible once begun | no-abort transition + epoch rotation tests | done |
 | Source remains protected before fence confirmation | fencing fail-closed test | done |

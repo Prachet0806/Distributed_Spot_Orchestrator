@@ -72,6 +72,36 @@ def test_controller_activation_waits_for_target_heartbeat():
     ]
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_lost_activation_response_is_read_only_reconciled(confirmed):
+    from unittest.mock import Mock
+
+    channel = Mock(side_effect=ConnectionError("activation response lost"))
+    worker = WorkerExecution(
+        lambda _: None,
+        controller_channel_factory=lambda _: channel,
+        lease_proof=lambda: {"owner": "leader", "generation": 2},
+    )
+    worker._confirm_heartbeat = Mock(
+        side_effect=None if confirmed else RuntimeError("no matching execution receipt")
+    )
+    state = SimpleNamespace(
+        plan=SimpleNamespace(plan_id="p", job_id="j"),
+        target_host="target",
+        target_instance_id="i-target",
+        expected_epoch=1,
+        target_pid=42,
+        target_process_start="start",
+    )
+    if confirmed:
+        assert worker.activate(state)["resolved_by"] == "execution_receipt"
+    else:
+        with pytest.raises(RuntimeError, match="no matching"):
+            worker.activate(state)
+    channel.assert_called_once()
+    worker._confirm_heartbeat.assert_called_once()
+
+
 def test_fence_gate_rechecks_target_containment():
     coordinator = MigrationCoordinator(
         None, None, None, None, None, None, target_containment_probe=lambda state: False

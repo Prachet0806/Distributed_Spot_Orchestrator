@@ -14,6 +14,9 @@ def probe(bucket, kms_key, *, s3=None):
 
     root = Path(__file__).resolve().parent.parent
     digest = verify_control_tree(root)
+    from worker.storage_quota import require_storage_quota
+
+    quota = require_storage_quota()
     checked = subprocess.run(
         ["bash", str(root / "checkpoint/criu_wrapper.sh"), "preflight"],
         capture_output=True,
@@ -61,6 +64,7 @@ def probe(bucket, kms_key, *, s3=None):
         "python_version": platform.python_version(),
         "criu_version": version.stdout.strip(),
         "storage_verified": verified,
+        "storage_quota": quota,
         "allowed_workload_digests": json.loads(
             (root / "allowed-workloads.json").read_text()
         )["allowed_sha256"],

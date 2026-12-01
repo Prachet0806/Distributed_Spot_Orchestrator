@@ -43,5 +43,5 @@ Protocols #1, #6, #14, #15; contract matrix C01, C03, C15, C17, C19.
 
 `orchestrator/admission.py`, `orchestrator/job_lifecycle.py`,
 `orchestrator/main.py`, `scripts/spotctl.py`, `worker/job_runner.py`.
-Operator flow: [pilot guide](../operating-the-pilot.md). Qualification: M2/M5
-in the [roadmap](../mvp-and-product-roadmap.md).
+Operator flow: [pilot guide](../operating-the-pilot.md). Current qualification:
+CP2 locally and CP6 in AWS; see the [checkpoint tracker](../mvp-completion-checkpoints.md).

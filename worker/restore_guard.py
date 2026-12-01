@@ -123,6 +123,9 @@ def run_restore(
         raise PermissionError("worker boot identity must be private to root")
     provider = json.loads(boot_path.read_text()).get("provider")
     if provider == "aws":
+        from worker.storage_quota import require_storage_quota
+
+        require_storage_quota()
         script = Path(images_dir) / "appstate" / "workload.py"
         if not script.is_file() or script.is_symlink():
             raise ValueError("restored workload script is missing or linked")

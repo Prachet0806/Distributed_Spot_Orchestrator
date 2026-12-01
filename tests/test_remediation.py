@@ -454,6 +454,18 @@ def test_plan_hash_tampering_blocks_recovery():
     coordinator.rollback_source.assert_not_called()
 
 
+def test_recovery_hash_survives_dynamo_integral_float_roundtrip():
+    from tests.test_outcome_resolution import _plan
+
+    plan = _plan()
+    assert any(isinstance(step.estimated_seconds, float) for step in plan.steps)
+    document = {"plan_hash": plan.plan_hash, "execution_plan": decode(encode(plan))}
+    assert decode_plan(document).plan_hash == plan.plan_hash
+    document["execution_plan"]["steps"][0]["estimated_seconds"] += 1
+    with pytest.raises(ValueError, match="integrity"):
+        decode_plan(document)
+
+
 def test_gc_claim_blocks_later_checkpoint_use():
     store = CheckpointStore()
     store.put(dict(checkpoint_id="c", lineage_id="j", durability="DURABLE"))

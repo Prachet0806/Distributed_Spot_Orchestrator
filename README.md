@@ -13,13 +13,14 @@ compute.
 
 ## Status
 
-Local application and emulated checks pass. Real CRIU 4.2 migrations passed
-11/11 final-digest runs on WSL2 with equivalent fixture output. Native supported
-image qualification and live AWS acceptance remain open; AWS is the final MVP
-gate. Local evidence is not proof of deployed IAM/KMS/EC2/S3 behavior, billed
-savings, or production readiness. See the [MVP roadmap](docs/mvp-and-product-roadmap.md),
-[remediation ledger](docs/p1-p2-remediation.md) and
-[runtime evidence](docs/local-runtime-qualification.md).
+CP1–CP3 passed locally, including 10/10 native Ubuntu guest migrations for one
+pinned workload/runtime pair. CP4 performance/endurance, CP5 release freeze and
+CP6 live AWS acceptance remain. AWS is the final MVP gate. Local evidence does
+not prove deployed IAM/KMS/EC2/S3 behavior, billed savings or production
+readiness. See the [current acceptance report](docs/cp1-cp3-local-acceptance.md),
+[completion checkpoints](docs/mvp-completion-checkpoints.md),
+[MVP roadmap](docs/mvp-and-product-roadmap.md) and
+[remediation ledger](docs/p1-p2-remediation.md).
 
 ## Start here
 
@@ -57,8 +58,11 @@ python scripts/run_local_lab.py --mode services --output lab-results
 terraform -chdir=infra/aws validate
 ```
 
-The service lab uses local AWS-service emulation. Real CRIU qualification
-requires Linux root, CRIU and SSH; follow the [runtime qualification procedure](docs/local-runtime-qualification.md).
+The service lab uses local AWS-service emulation. Native Linux qualification
+requires Linux root, CRIU and SSH; see the
+[current acceptance and reproduction procedure](docs/cp1-cp3-local-acceptance.md).
+The [runtime qualification record](docs/local-runtime-qualification.md) is the
+historical WSL investigation.
 Do not run `terraform apply` or enable migrations until the staged gates in the
 [roadmap](docs/mvp-and-product-roadmap.md) are satisfied.
 

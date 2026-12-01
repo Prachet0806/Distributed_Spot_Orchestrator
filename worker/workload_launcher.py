@@ -162,7 +162,6 @@ class WorkloadLauncher:
         self._init_db()
         from worker.resource_limits import require_disk_headroom
 
-        require_disk_headroom(self.workspace)
         request = json.dumps(specification, sort_keys=True)
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -177,6 +176,11 @@ class WorkloadLauncher:
                         "launch outcome UNKNOWN; reconcile before repeating"
                     )
                 return json.loads(row[1])
+            require_disk_headroom(self.workspace)
+            if not local:
+                from worker.storage_quota import require_storage_quota
+
+                require_storage_quota(self.workspace)
             db.execute("INSERT INTO launches VALUES (?, ?, NULL)", (op, request))
         # Never pass the root launcher's AWS credentials or Python loader state
         # to the unprivileged job process.
@@ -224,17 +228,35 @@ class WorkloadLauncher:
         ):
             os.close(log_fd)
             raise PermissionError("workload log must be a root-owned regular file")
-        with os.fdopen(log_fd, "ab") as log:
-            process = subprocess.Popen(
-                [sys.executable, "-I", str(Path(__file__).with_name("job_runner.py"))],
-                cwd=self.workspace,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=log,
-                start_new_session=True,
-                **options,
-            )
+        completion_fd = None
+        try:
+            if not local:
+                from worker.completion_reserve import reserve_completion
+
+                completion_fd = reserve_completion(self.workspace / "completion.json")
+                env["WORKLOAD_COMPLETION_FD"] = str(completion_fd)
+                options["pass_fds"] = (completion_fd,)
+            with os.fdopen(log_fd, "ab") as log:
+                log_fd = None
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(Path(__file__).with_name("job_runner.py")),
+                    ],
+                    cwd=self.workspace,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=log,
+                    start_new_session=True,
+                    **options,
+                )
+        finally:
+            if log_fd is not None:
+                os.close(log_fd)
+            if completion_fd is not None:
+                os.close(completion_fd)
         result = {
             "pid": process.pid,
             "job_id": specification["job_id"],

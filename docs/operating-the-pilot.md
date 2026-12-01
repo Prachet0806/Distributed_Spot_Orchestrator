@@ -34,9 +34,12 @@ runtime; changing a pool does not silently repin those jobs. The configured
 in another region. Configure both SSH private key and known-hosts paths; the
 interruption monitor uses that transport too.
 
-`storage_gb` is provisioned root-volume capacity, not an enforced workload disk
-quota. Leave space for the OS, staged images, logs and checkpoints. Resource
-quotas and bounded output policy must be qualified before widening the pilot.
+`storage_gb` is provisioned root-volume capacity. The qualified workload profile
+separately enforces **1 GiB and 8,192 inodes** for UID 62000, a 64 MiB per-file
+limit, and reserved control/receipt space. Increasing root volume size does not
+increase the workload quota. Bake ext4 user quota support and its matching kernel
+module into the image; launch and restore fail closed without it. Other resource
+budgets require a new qualified profile. See [CP1–CP3 evidence](cp1-cp3-local-acceptance.md).
 
 ## Risk evidence
 

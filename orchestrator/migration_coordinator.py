@@ -808,11 +808,25 @@ class MigrationCoordinator:
                 timeout=self.fencing_timeout_seconds,
                 op_id=op_id + "-invalidate",
             )
-            self._run_with_timeout(
-                lambda: self._fence_terminate_hook(plan),
-                timeout=self.fencing_timeout_seconds,
-                op_id=op_id + "-terminate",
-            )
+            try:
+                self._run_with_timeout(
+                    lambda: self._fence_terminate_hook(plan),
+                    timeout=self.fencing_timeout_seconds,
+                    op_id=op_id + "-terminate",
+                )
+            except Exception:
+                # A lost terminate response is not permission to signal again.
+                # Only an explicit, identity-bound dead-process proof permits
+                # forward progress. None/unknown/transport failure stays gated.
+                if self._fence_verify is None:
+                    raise
+                proof = self._run_with_timeout(
+                    lambda: self._fence_verify(plan),
+                    timeout=self.fencing_timeout_seconds,
+                    op_id=op_id + "-resolve-terminate",
+                )
+                if proof is not True:
+                    raise
             self._run_with_timeout(
                 lambda: self._fence_verify_hook(plan),
                 timeout=self.fencing_timeout_seconds,

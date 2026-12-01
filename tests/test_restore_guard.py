@@ -126,6 +126,7 @@ def test_restore_status_requires_same_stopped_pid(tmp_path):
 
 
 def test_aws_restore_revalidates_and_pins_script_before_criu(tmp_path, monkeypatch):
+    monkeypatch.setattr("worker.storage_quota.require_storage_quota", lambda: {})
     images_root = tmp_path / "images"
     images = images_root / "chk-1"
     appstate = images / "appstate"

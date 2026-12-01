@@ -25,6 +25,18 @@ install -d -o spotjob -g spotjob -m 2770 /opt/job_workspace/storage
 install -d -o spotjob -g spotjob -m 2770 /opt/job_workspace/flags
 install -d -o root -g root -m 0755 /opt/spot-worker-staged
 
+# The baked ext4 root must already have user quotas enabled. Fail closed;
+# never change filesystem features on a live worker to make readiness pass.
+cd /opt/spot-worker-control
+python3 -I -c 'import sys; sys.path.insert(0, "/opt/spot-worker-control"); from worker.storage_quota import main; main()' configure
+# These separate in-memory filesystems must not bypass the root UID quota.
+for directory in /dev/shm /dev/mqueue /run/lock; do
+  if [ -d "$directory" ]; then
+    chown root:ubuntu "$directory"
+    chmod 1770 "$directory"
+  fi
+done
+
 # Qualified workloads are CPU batch jobs without external network effects.
 # The root-owned interruption monitor is the only worker component that needs IMDS.
 command -v iptables >/dev/null
@@ -33,6 +45,12 @@ iptables -C OUTPUT -m owner --uid-owner 62000 -j REJECT 2>/dev/null || \
   iptables -I OUTPUT 1 -m owner --uid-owner 62000 -j REJECT
 ip6tables -C OUTPUT -m owner --uid-owner 62000 -j REJECT 2>/dev/null || \
   ip6tables -I OUTPUT 1 -m owner --uid-owner 62000 -j REJECT
+
+# Local qualification exercises exactly the identity/filesystem/network setup,
+# but has no metadata service and must never start an AWS interruption poller.
+if [ "${1:-}" = "--local-qualification" ]; then
+  exit 0
+fi
 
 cat > /etc/systemd/system/spot-worker-interruption.service <<'UNIT'
 [Unit]
