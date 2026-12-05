@@ -50,13 +50,16 @@ def monitor_spot_interruption(
     when a termination is scheduled.
     """
     token = None
+    token_expires_at = 0.0
+    refresh_margin = min(60.0, IMDS_TOKEN_TTL / 10)
     while True:
         if stop_event is not None and stop_event.is_set():
             return False
 
         try:
-            if token is None:
+            if token is None or time.monotonic() >= token_expires_at - refresh_margin:
                 token = _fetch_imds_v2_token()
+                token_expires_at = time.monotonic() + IMDS_TOKEN_TTL
 
             action = _get_spot_instance_action(token=token)
             if action:
@@ -65,16 +68,26 @@ def monitor_spot_interruption(
                 return True
         except urllib.error.HTTPError as exc:
             # 404 means no interruption scheduled
-            if exc.code != 404:
+            if exc.code == 401:
+                token = None
+                token_expires_at = 0.0
+                logger("IMDS token rejected; refreshing on next poll.")
+            elif exc.code != 404:
                 logger(f"IMDS HTTP error: {exc}")
         except urllib.error.URLError as exc:
             logger(f"IMDS connection error: {exc}")
             token = None
+            token_expires_at = 0.0
         except Exception as exc:
             logger(f"IMDS unexpected error: {exc}")
             token = None
+            token_expires_at = 0.0
 
-        time.sleep(poll_interval)
+        if stop_event is not None:
+            if stop_event.wait(poll_interval):
+                return False
+        else:
+            time.sleep(poll_interval)
 
 
 def main():

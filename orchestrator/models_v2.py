@@ -2,6 +2,7 @@
 """V2 domain contracts for plans, execution records, and evidence."""
 
 from __future__ import annotations
+from common_time import utc_now
 
 import hashlib
 import json
@@ -163,7 +164,7 @@ class MigrationPlanV2:
     def is_expired(self, now: datetime | None = None) -> bool:
         if not self.expires_at:
             return False
-        ts = now or datetime.utcnow()
+        ts = now or utc_now()
         return ts > datetime.fromisoformat(self.expires_at)
 
 

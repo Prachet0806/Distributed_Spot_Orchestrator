@@ -307,7 +307,9 @@ def main():
             if args.cli:
                 from scripts.lab_services import LabServices
 
-                services = LabServices(port())
+                services = LabServices(
+                    port(), endpoint=os.environ.get("SPOT_TEST_ENDPOINT")
+                )
                 services.cli(
                     "run",
                     "--name",

@@ -1,3 +1,4 @@
+from common_time import utc_now
 import logging
 import time
 from datetime import datetime
@@ -87,7 +88,7 @@ class DynamoRegistry:
             "version": 0,
             "execution_epoch": 0,
             "active_migration_id": None,
-            "last_updated": datetime.utcnow().isoformat(),
+            "last_updated": utc_now().isoformat(),
             **attrs,
         }
         validate_job_record(item)
@@ -197,7 +198,7 @@ class DynamoRegistry:
                 ":version": new_version,
                 ":epoch": new_epoch,
                 ":active": new_active,
-                ":last_updated": datetime.utcnow().isoformat(),
+                ":last_updated": utc_now().isoformat(),
                 ":expected": current_version,
             }
             expr_parts = [

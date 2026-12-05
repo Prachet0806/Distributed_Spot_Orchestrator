@@ -1,4 +1,5 @@
 from __future__ import annotations
+from common_time import utc_now
 
 import logging
 import uuid
@@ -108,7 +109,7 @@ class CompatibilityEngine:
             workload_requirements_version="1.0",
             status=status,
             dimensions=dimensions,
-            assessed_at=datetime.utcnow(),
+            assessed_at=utc_now(),
             assessor_version="v2-1",
         )
 

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 
 from orchestrator.recovery_feasibility import RecoveryFeasibility
@@ -106,7 +106,7 @@ class CostRiskEvaluator:
                 "Risk modeled as interruption probability",
             ],
             confidence=workload_estimate.prediction_confidence,
-            evaluated_at=datetime.utcnow(),
+            evaluated_at=datetime.now(timezone.utc),
             estimator_version=workload_estimate.estimator_version,
             risk_model_version=self.risk_model_version,
         )
@@ -130,6 +130,10 @@ class CostRiskEvaluator:
         fencing_duration_seconds: float = 0.0,
         activation_duration_seconds: float = 0.0,
         finalization_duration_seconds: float = 0.0,
+        stay_interruption_risk: float = 0.0,
+        upload_transfer_cost_per_gb: float | None = None,
+        download_transfer_cost_per_gb: float | None = None,
+        storage_duration_seconds: float | None = None,
     ) -> CostAnalysis:
         remaining_hours = (
             workload_estimate.remaining_runtime_seconds / 3600
@@ -141,8 +145,11 @@ class CostRiskEvaluator:
         candidate_compute = candidate_price_per_hour * remaining_hours
 
         checkpoint_size_gb = (checkpoint_size_bytes or 0) / (1024**3)
-        storage_cost = checkpoint_size_gb * self.storage_cost_per_gb_month
-        transfer_cost = checkpoint_size_gb * self.transfer_cost_per_gb
+        storage_months = max(storage_duration_seconds or 0.0, 0.0) / (30 * 24 * 3600)
+        storage_cost = checkpoint_size_gb * self.storage_cost_per_gb_month * storage_months
+        upload_rate = self.transfer_cost_per_gb if upload_transfer_cost_per_gb is None else upload_transfer_cost_per_gb
+        download_rate = self.transfer_cost_per_gb if download_transfer_cost_per_gb is None else download_transfer_cost_per_gb
+        transfer_cost = checkpoint_size_gb * (upload_rate + download_rate)
 
         migration_overhead_hours = 0.0
         if checkpoint_duration_seconds:
@@ -175,7 +182,7 @@ class CostRiskEvaluator:
         )
 
         expected_total_cost = candidate_compute + total_migration_cost + expected_risk
-        expected_savings = current_compute - expected_total_cost
+        expected_savings = current_compute * (1 + stay_interruption_risk) - expected_total_cost
         completion_time_delta = migration_overhead_hours * 3600
 
         breakdown = CostBreakdown(
@@ -203,7 +210,7 @@ class CostRiskEvaluator:
                 "Migration overhead additive",
             ],
             confidence=workload_estimate.prediction_confidence,
-            evaluated_at=datetime.utcnow(),
+            evaluated_at=datetime.now(timezone.utc),
             estimator_version=workload_estimate.estimator_version,
             risk_model_version=self.risk_model_version,
         )
@@ -282,5 +289,5 @@ class CostRiskEvaluator:
             alternative_cost=alternative_cost,
             assumptions=assumptions,
             confidence=recovery_feasibility.feasibility_confidence,
-            evaluated_at=datetime.utcnow(),
+            evaluated_at=datetime.now(timezone.utc),
         )

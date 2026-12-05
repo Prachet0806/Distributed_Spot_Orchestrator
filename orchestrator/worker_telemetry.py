@@ -20,6 +20,7 @@ module is exercised by tests + the emulated path.
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
@@ -270,7 +271,7 @@ class WorkerTelemetryReader:
 
         try:
             res = self.transport.run_command(
-                f"cat {self.workspace_root}/{name}", timeout=15.0
+                f"cat {shlex.quote(f'{self.workspace_root}/{name}')}", timeout=15.0
             )
         except Exception:
             return None

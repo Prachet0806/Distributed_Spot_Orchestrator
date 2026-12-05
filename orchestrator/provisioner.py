@@ -1,5 +1,6 @@
 """Pool-authoritative AWS provisioning and explicit V2 emulation."""
 
+from common_time import utc_now
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -111,7 +112,7 @@ class Provisioner:
             dns,
             "running",
             operation_id,
-            datetime.utcnow(),
+            utc_now(),
             definition["region"],
         )
         if self.operation_store is not None:
@@ -257,7 +258,7 @@ class EmulatedProvisioner:
             "localhost",
             "running",
             operation_id,
-            datetime.utcnow(),
+            utc_now(),
         )
 
     def provision_from_pool(

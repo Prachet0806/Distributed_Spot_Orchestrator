@@ -7,17 +7,20 @@ from pathlib import Path
 
 
 class LabServices:
-    def __init__(self, port):
+    def __init__(self, port, endpoint=None):
         import boto3
-        from moto.server import ThreadedMotoServer
 
         from storage.dynamo_registry import DynamoRegistry
 
-        self.server = ThreadedMotoServer(
-            ip_address="127.0.0.1", port=port, verbose=False
-        )
-        self.server.start()
-        endpoint = f"http://127.0.0.1:{port}"
+        self.server = None
+        if endpoint is None:
+            from moto.server import ThreadedMotoServer
+
+            self.server = ThreadedMotoServer(
+                ip_address="127.0.0.1", port=port, verbose=False
+            )
+            self.server.start()
+            endpoint = f"http://127.0.0.1:{port}"
         self.environment = {
             **os.environ,
             "AWS_ACCESS_KEY_ID": "testing",
@@ -27,6 +30,15 @@ class LabServices:
             "AWS_ENDPOINT_URL": endpoint,
             "AWS_EC2_METADATA_DISABLED": "true",
         }
+        prefix = os.getenv("SPOT_TEST_TABLE_PREFIX", "lab")
+        self.tables = {
+            "jobs": f"{prefix}-jobs",
+            "plans": f"{prefix}-plans",
+            "checkpoints": f"{prefix}-checkpoints",
+            "operations": f"{prefix}-operations",
+            "audit": f"{prefix}-audit",
+            "reservations": f"{prefix}-reservations",
+        }
         self.resource = boto3.resource(
             "dynamodb",
             endpoint_url=endpoint,
@@ -35,16 +47,16 @@ class LabServices:
             aws_secret_access_key="testing",
         )
         for table, key in [
-            ("lab-jobs", "job_id"),
-            ("lab-plans", "plan_id"),
-            ("lab-checkpoints", "checkpoint_id"),
-            ("lab-operations", "operation_key"),
-            ("lab-audit", "audit_id"),
-            ("lab-reservations", "pool_id"),
+            (self.tables["jobs"], "job_id"),
+            (self.tables["plans"], "plan_id"),
+            (self.tables["checkpoints"], "checkpoint_id"),
+            (self.tables["operations"], "operation_key"),
+            (self.tables["audit"], "audit_id"),
+            (self.tables["reservations"], "pool_id"),
         ]:
             kwargs = {}
             definitions = [{"AttributeName": key, "AttributeType": "S"}]
-            if table == "lab-jobs":
+            if table == self.tables["jobs"]:
                 definitions.append({"AttributeName": "state", "AttributeType": "S"})
                 kwargs["GlobalSecondaryIndexes"] = [
                     {
@@ -53,7 +65,7 @@ class LabServices:
                         "Projection": {"ProjectionType": "ALL"},
                     }
                 ]
-            if table == "lab-operations":
+            if table == self.tables["operations"]:
                 definitions.append(
                     {"AttributeName": "operation_id", "AttributeType": "S"}
                 )
@@ -66,7 +78,7 @@ class LabServices:
                         "Projection": {"ProjectionType": "ALL"},
                     }
                 ]
-            if table == "lab-checkpoints":
+            if table == self.tables["checkpoints"]:
                 definitions.append(
                     {"AttributeName": "lineage_id", "AttributeType": "S"}
                 )
@@ -86,7 +98,9 @@ class LabServices:
                 BillingMode="PAY_PER_REQUEST",
                 **kwargs,
             )
-        self.registry = DynamoRegistry("lab-jobs", dynamodb_resource=self.resource)
+        self.registry = DynamoRegistry(
+            self.tables["jobs"], dynamodb_resource=self.resource
+        )
         self.calls = []
 
     def cli(self, *arguments, success=True):
@@ -96,7 +110,7 @@ class LabServices:
                 sys.executable,
                 "scripts/spotctl.py",
                 "--table",
-                "lab-jobs",
+                self.tables["jobs"],
                 "--region",
                 "us-east-1",
                 *arguments,
@@ -105,7 +119,7 @@ class LabServices:
             env=self.environment,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=120 if self.server is None else 30,
             check=False,
         )
         self.calls.append(
@@ -119,4 +133,8 @@ class LabServices:
         return result.stdout
 
     def close(self):
-        self.server.stop()
+        if self.server is not None:
+            self.server.stop()
+        else:
+            for table_name in self.tables.values():
+                self.resource.Table(table_name).delete()

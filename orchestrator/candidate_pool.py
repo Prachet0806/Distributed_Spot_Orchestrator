@@ -1,3 +1,4 @@
+from common_time import utc_now
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -66,7 +67,7 @@ class CandidatePool:
     placement_constraints: PoolPlacementConstraints = field(
         default_factory=PoolPlacementConstraints
     )
-    created_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=utc_now)
     version: int = 1
     # Track C3: pool lifecycle (ACTIVE→DEGRADED→RETIRING→RETIRED, §7.4.2)
     # and per-pool migration concurrency limit (double-guarded).

@@ -1,3 +1,4 @@
+from common_time import utc_now
 import logging
 import uuid
 from collections.abc import Callable
@@ -437,7 +438,7 @@ class ReconciliationManager:
             mismatch_type=mismatch_type,
             severity=severity,
             details=details,
-            detected_at=datetime.utcnow(),
+            detected_at=utc_now(),
             trigger=trigger,
             suggested_action=(
                 ReconciliationAction.AUTO_REMEDIATE
@@ -494,7 +495,7 @@ class ReconciliationManager:
             action_type=finding.mismatch_type.value,
             parameters={**finding.details, **finding.recommended_remediation},
             priority=1 if finding.severity == "HIGH" else 2,
-            requested_at=datetime.utcnow(),
+            requested_at=utc_now(),
         )
         if self.remediation_callback:
             self.remediation_callback(request)

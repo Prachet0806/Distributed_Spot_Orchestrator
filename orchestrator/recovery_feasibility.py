@@ -1,3 +1,4 @@
+from common_time import utc_now
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -79,7 +80,7 @@ class RecoveryFeasibilityEngine:
                 assumptions=assumptions,
                 confidence=0.0,
                 feasibility_confidence=0.0,
-                evaluated_at=datetime.utcnow(),
+                evaluated_at=utc_now(),
                 infeasible_reason="No interruption deadline provided",
             )
 
@@ -102,7 +103,7 @@ class RecoveryFeasibilityEngine:
                     assumptions=assumptions,
                     confidence=0.0,
                     feasibility_confidence=0.0,
-                    evaluated_at=datetime.utcnow(),
+                    evaluated_at=utc_now(),
                     infeasible_reason="Unknown step durations prevent feasibility determination",
                 )
 
@@ -117,7 +118,7 @@ class RecoveryFeasibilityEngine:
                 assumptions=assumptions,
                 confidence=0.0,
                 feasibility_confidence=0.0,
-                evaluated_at=datetime.utcnow(),
+                evaluated_at=utc_now(),
                 infeasible_reason="Low confidence estimates prevent feasibility determination",
             )
 
@@ -139,7 +140,7 @@ class RecoveryFeasibilityEngine:
                 assumptions=assumptions,
                 confidence=min(workload_confidence, candidate_confidence),
                 feasibility_confidence=feasibility_confidence,
-                evaluated_at=datetime.utcnow(),
+                evaluated_at=utc_now(),
             )
 
         return RecoveryFeasibility(
@@ -152,7 +153,7 @@ class RecoveryFeasibilityEngine:
             assumptions=assumptions,
             confidence=min(workload_confidence, candidate_confidence),
             feasibility_confidence=feasibility_confidence,
-            evaluated_at=datetime.utcnow(),
+            evaluated_at=utc_now(),
             infeasible_reason=f"Required {total_required:.0f}s exceeds deadline {interruption_deadline_seconds:.0f}s",
         )
 

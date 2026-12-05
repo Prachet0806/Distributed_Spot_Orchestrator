@@ -1,4 +1,4 @@
-# Checkpoint encryption key (ADR-016: S3 + SSE-KMS, MRK-capable).
+# Checkpoint encryption key (ADR-016: S3 + SSE-KMS, single-region hub key).
 # Pass its ARN back as kms_key_arn to scope the worker KMS policy (iam.tf).
 
 resource "aws_kms_key" "checkpoint_key" {

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from common_time import utc_now
 
 import logging
 import uuid
@@ -128,7 +129,7 @@ class PlacementEngine:
         (never consumed) for per-pool headroom — exhausted pools yield
         CAPACITY_UNAVAILABLE exclusion, not queueing.
         """
-        now = datetime.utcnow()
+        now = utc_now()
         # Pre-normalize operational cost across ELIGIBLE candidates only.
         eligible_costs = []
         eligibility_cache: dict[str, PlacementEligibility] = {}

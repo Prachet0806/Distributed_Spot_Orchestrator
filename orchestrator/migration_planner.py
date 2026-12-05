@@ -1,3 +1,4 @@
+from common_time import utc_now
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -64,7 +65,7 @@ class MigrationPlan:
     source_region: str = ""
 
     def is_expired(self, now: datetime | None = None) -> bool:
-        now = now or datetime.utcnow()
+        now = now or utc_now()
         expires_at = self.expires_at
         if (expires_at.tzinfo is None) != (now.tzinfo is None):
             # Mixed naive/aware (deadlines.py yields aware absolute
@@ -134,7 +135,7 @@ class MigrationPlanner:
             return hit  # duplicate creation request → idempotent return
         migration_id = migration_id or uuid.uuid4().hex
         plan_id = f"plan-{uuid.uuid4().hex[:16]}"
-        created_at = datetime.utcnow()
+        created_at = utc_now()
 
         if regime == MigrationRegime.EMERGENCY:
             expires_at = absolute_deadline or (

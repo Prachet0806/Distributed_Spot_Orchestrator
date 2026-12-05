@@ -1,3 +1,4 @@
+from common_time import utc_now
 import logging
 import math
 from dataclasses import dataclass
@@ -96,14 +97,14 @@ class WorkloadEstimator:
             progress=observation.progress,
             remaining_runtime_seconds=remaining_runtime,
             expected_completion_at=(
-                datetime.utcnow() + timedelta(seconds=remaining_runtime)
+                utc_now() + timedelta(seconds=remaining_runtime)
                 if remaining_runtime is not None
                 else None
             ),
             prediction_confidence=min(observation.observation_confidence, 0.9),
             checkpoint_size_estimate_bytes=checkpoint_size_est,
             checkpoint_duration_estimate_seconds=checkpoint_duration_est,
-            estimated_at=datetime.utcnow(),
+            estimated_at=utc_now(),
             estimator_version=self.config.estimator_version,
             model_version=self.config.model_version,
             observation_snapshot_version=observation.observed_at.isoformat(),
@@ -199,7 +200,7 @@ class WorkloadEstimator:
             prediction_confidence=0.1,
             checkpoint_size_estimate_bytes=None,
             checkpoint_duration_estimate_seconds=None,
-            estimated_at=datetime.utcnow(),
+            estimated_at=utc_now(),
             estimator_version=self.config.estimator_version,
             model_version=self.config.model_version,
             observation_snapshot_version="none",

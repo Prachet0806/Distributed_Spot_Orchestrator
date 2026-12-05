@@ -1,5 +1,7 @@
 # orchestrator/main.py
 import argparse
+import ipaddress
+import hmac
 import json
 import logging
 import logging.config
@@ -10,7 +12,7 @@ import threading
 import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 DEFAULT_JOB_STATES = (
     "PENDING",
@@ -23,6 +25,7 @@ DEFAULT_JOB_STATES = (
 )
 
 import yaml
+from common_time import utc_now
 
 from orchestrator.candidate_compatibility import CompatibilityEngine
 from orchestrator.candidate_placement import (
@@ -105,9 +108,24 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         auth_token = os.getenv("HEALTH_AUTH_TOKEN")
         parsed = urlparse(self.path)
-        query_params = parse_qs(parsed.query)
+        protected = parsed.path in {"/health", "/ready", "/metrics"}
+        supplied_token = self.headers.get("Authorization", "")
+        if supplied_token.startswith("Bearer "):
+            supplied_token = supplied_token[7:]
+        else:
+            supplied_token = ""
 
-        if auth_token and query_params.get("token", [None])[0] != auth_token:
+        bind_host = self.server.server_address[0]
+        is_loopback = ipaddress.ip_address(bind_host).is_loopback
+        auth_invalid = bool(auth_token) and not hmac.compare_digest(
+            supplied_token, auth_token
+        )
+
+        if protected and (
+            parsed.query
+            or (not is_loopback and (not auth_token or auth_invalid))
+            or (auth_token and auth_invalid)
+        ):
             self.send_response(403)
             self.send_header("Content-type", "application/json")
             self.end_headers()
@@ -142,8 +160,13 @@ class HealthHandler(BaseHTTPRequestHandler):
         return
 
 
-def start_health_server(port=8080, timeout=10, readiness_provider=None):
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+def start_health_server(
+    port=8080, timeout=10, readiness_provider=None, bind_address=None
+):
+    server = HTTPServer(
+        (bind_address or os.getenv("HEALTH_BIND_ADDRESS", "127.0.0.1"), port),
+        HealthHandler,
+    )
     server.timeout = timeout
     server.readiness_provider = readiness_provider
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1139,11 +1162,11 @@ def run_iteration(context):
                 checkpoint_duration_seconds=job.get("checkpoint_duration_seconds"),
                 cpu_utilization=job.get("cpu_utilization"),
                 memory_utilization=job.get("memory_utilization"),
-                observed_at=datetime.fromisoformat(job["progress_observed_at"]).replace(
-                    tzinfo=None
+                observed_at=datetime.fromisoformat(
+                    job["progress_observed_at"].replace("Z", "+00:00")
                 )
                 if job.get("progress_observed_at")
-                else datetime.utcnow(),
+                else utc_now(),
                 observation_confidence=job.get("observation_confidence", 0.5),
             )
 
@@ -1250,6 +1273,7 @@ def run_iteration(context):
                 finalization_duration_seconds=definitions[r].get(
                     "finalization_seconds", 10.0
                 ),
+                stay_interruption_risk=interruption_risk,
             )
             ca.target_pool_id = r
             candidate_analyses.append(ca)

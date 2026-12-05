@@ -1,3 +1,4 @@
+from common_time import utc_now
 import logging
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -80,7 +81,7 @@ class MigrationHistory:
             outcome=MigrationOutcome.FAILED,
             source_candidate_id=plan.source_pool_id,
             target_candidate_id=plan.target_pool_id,
-            started_at=datetime.utcnow(),
+            started_at=utc_now(),
             policy_decision={
                 "decision": policy_decision.decision.value,
                 "regime": policy_decision.regime.value,
@@ -142,7 +143,7 @@ class MigrationHistory:
                     "result_schema": schema,
                     "error": error,
                     "duration_seconds": duration,
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": utc_now().isoformat(),
                 }
             )
             if self.storage:
@@ -154,7 +155,7 @@ class MigrationHistory:
         record = self._get(migration_id)
         if record:
             record.outcome = MigrationOutcome(outcome)
-            record.completed_at = datetime.utcnow()
+            record.completed_at = utc_now()
             record.total_duration_seconds = (
                 record.completed_at - record.started_at
             ).total_seconds()

@@ -37,6 +37,32 @@ resource "aws_s3_bucket_lifecycle_configuration" "checkpoints" {
       days_after_initiation = 7
     }
   }
+  # This bucket is a control-plane artifact store; lineage-aware application GC
+  # owns checkpoint retention. Lifecycle only reclaims old noncurrent versions
+  # after 90 days as a cost backstop (well beyond ADR-013's 24h recovery age).
+  rule {
+    id     = "expire-old-noncurrent-versions"
+    status = "Enabled"
+    noncurrent_version_expiration {
+      noncurrent_days = 90
+    }
+    expired_object_delete_marker = true
+  }
+}
+
+resource "aws_s3_bucket_policy" "checkpoints_tls_only" {
+  bucket = aws_s3_bucket.checkpoints.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "DenyInsecureTransport"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.checkpoints.arn, "${aws_s3_bucket.checkpoints.arn}/*"]
+      Condition = { Bool = { "aws:SecureTransport" = "false" } }
+    }]
+  })
 }
 
 resource "aws_s3_bucket_public_access_block" "checkpoints" {

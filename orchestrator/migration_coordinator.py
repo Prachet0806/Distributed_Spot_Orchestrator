@@ -1,3 +1,4 @@
+from common_time import as_utc, utc_now
 import concurrent.futures
 import logging
 import time
@@ -53,7 +54,7 @@ class OperationRecord:
 class MigrationExecutionState:
     plan: MigrationPlan
     current_state: MigrationState = MigrationState.PLANNED
-    state_entered_at: datetime = field(default_factory=datetime.utcnow)
+    state_entered_at: datetime = field(default_factory=utc_now)
     operations: list[OperationRecord] = field(default_factory=list)
     source_ownership: bool = True
     target_ownership: bool = False
@@ -293,7 +294,7 @@ class MigrationCoordinator:
             self._execution_state = MigrationExecutionState(
                 plan=plan,
                 current_state=MigrationState.FAILED,
-                state_entered_at=datetime.utcnow(),
+                state_entered_at=utc_now(),
                 execution_epoch=plan.execution_epoch,
                 expected_epoch=plan.execution_epoch,
                 checkpoint_id=plan.checkpoint_id,
@@ -303,7 +304,7 @@ class MigrationCoordinator:
         self._execution_state = MigrationExecutionState(
             plan=plan,
             current_state=MigrationState.PLANNED,
-            state_entered_at=datetime.utcnow(),
+            state_entered_at=utc_now(),
             execution_epoch=plan.execution_epoch,
             expected_epoch=plan.execution_epoch,
             checkpoint_id=plan.checkpoint_id,
@@ -764,7 +765,7 @@ class MigrationCoordinator:
         record = {
             "audit_id": new_ulid_like(),
             "event_type": event_type,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": utc_now().isoformat(),
             "component": "MigrationCoordinator",
         }
         if plan is not None:
@@ -996,7 +997,7 @@ class MigrationCoordinator:
             logger.warning(f"Transition {old_state} -> {new_state} may not be standard")
 
         self._execution_state.current_state = new_state
-        self._execution_state.state_entered_at = datetime.utcnow()
+        self._execution_state.state_entered_at = utc_now()
         logger.info(
             f"Migration {self._execution_state.plan.migration_id}: {old_state} -> {new_state}"
         )
@@ -1067,10 +1068,9 @@ class MigrationCoordinator:
             return
         remaining = None
         if plan.absolute_deadline is not None:
-            _now = datetime.utcnow()
-            if plan.absolute_deadline.tzinfo is not None and _now.tzinfo is None:
-                _now = _now.replace(tzinfo=timezone.utc)
-            remaining = (plan.absolute_deadline - _now).total_seconds()
+            _now = as_utc(utc_now())
+            deadline = as_utc(plan.absolute_deadline)
+            remaining = (deadline - _now).total_seconds()
         elif plan.deadline_seconds:
             remaining = plan.deadline_seconds - self._elapsed_mono()
         if remaining is None:
@@ -1386,10 +1386,9 @@ class MigrationCoordinator:
             plan.regime == MigrationRegime.EMERGENCY
             and plan.absolute_deadline is not None
         ):
-            _now = datetime.utcnow()
-            if plan.absolute_deadline.tzinfo is not None and _now.tzinfo is None:
-                _now = _now.replace(tzinfo=timezone.utc)
-            remaining = (plan.absolute_deadline - _now).total_seconds()
+            _now = as_utc(utc_now())
+            deadline = as_utc(plan.absolute_deadline)
+            remaining = (deadline - _now).total_seconds()
             if delay >= remaining:
                 raise DeadlineExceeded(
                     f"backoff {delay:.0f}s exceeds remaining deadline {remaining:.0f}s"
@@ -1527,7 +1526,7 @@ class MigrationCoordinator:
                 OperationRecord(
                     operation_id=op_id,
                     step_name=step_name,
-                    started_at=datetime.utcnow(),
+                    started_at=utc_now(),
                 )
             )
         return op_id
@@ -1538,7 +1537,7 @@ class MigrationCoordinator:
         with self._operation_lock:
             for op in self._execution_state.operations:
                 if op.operation_id == operation_id:
-                    op.completed_at = datetime.utcnow()
+                    op.completed_at = utc_now()
                     op.status = "SUCCEEDED"
                     op.result = result
                     break
@@ -1574,7 +1573,7 @@ class MigrationCoordinator:
         with self._operation_lock:
             for op in self._execution_state.operations:
                 if op.operation_id == operation_id:
-                    op.completed_at = datetime.utcnow()
+                    op.completed_at = utc_now()
                     op.status = "UNKNOWN" if unknown else "FAILED"
                     op.error = error
                     if unknown and self.plan_store is not None:

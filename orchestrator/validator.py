@@ -1,3 +1,4 @@
+from common_time import utc_now
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -109,7 +110,7 @@ class Validator:
         checkpoint_lineage: dict | None = None,
         strict_determinism: bool | None = None,
     ) -> ValidationReport:
-        started_at = datetime.utcnow()
+        started_at = utc_now()
         checks = []
 
         checks.append(self._check_l1_infrastructure(migration_id))
@@ -142,7 +143,7 @@ class Validator:
         # Ownership failure can never pass regardless of process health.
         if not (epoch_match and lineage_valid) and overall == ValidationResult.PASSED:
             overall = ValidationResult.FAILED
-        completed_at = datetime.utcnow()
+        completed_at = utc_now()
 
         return ValidationReport(
             migration_id=migration_id,
@@ -190,7 +191,7 @@ class Validator:
         )
 
     def _check_l1_infrastructure(self, migration_id: str) -> ValidationCheck:
-        started = datetime.utcnow()
+        started = utc_now()
         if self.infra_probe is not None:
             try:
                 details = dict(self.infra_probe(migration_id=migration_id))
@@ -209,11 +210,11 @@ class Validator:
             level=ValidationLevel.L1_INFRASTRUCTURE,
             passed=passed,
             details=details,
-            duration_seconds=(datetime.utcnow() - started).total_seconds(),
+            duration_seconds=(utc_now() - started).total_seconds(),
         )
 
     def _check_l2_application(self, migration_id: str) -> ValidationCheck:
-        started = datetime.utcnow()
+        started = utc_now()
         if self.app_probe is not None:
             try:
                 details = dict(self.app_probe(migration_id=migration_id))
@@ -229,7 +230,7 @@ class Validator:
             level=ValidationLevel.L2_APPLICATION,
             passed=passed,
             details=details,
-            duration_seconds=(datetime.utcnow() - started).total_seconds(),
+            duration_seconds=(utc_now() - started).total_seconds(),
         )
 
     def _check_l3_state_equivalence(
@@ -238,7 +239,7 @@ class Validator:
         target: dict | None,
         tolerance: dict | None,
     ) -> ValidationCheck:
-        started = datetime.utcnow()
+        started = utc_now()
         tol = tolerance or self.default_tolerance
         # Only versioned V2 contracts are accepted.
         flat: dict = {}
@@ -267,7 +268,7 @@ class Validator:
                     "error": "Missing source or target snapshot",
                     "inconclusive": True,
                 },
-                duration_seconds=(datetime.utcnow() - started).total_seconds(),
+                duration_seconds=(utc_now() - started).total_seconds(),
             )
 
         for key, tol_val in flat.items():
@@ -300,7 +301,7 @@ class Validator:
             level=ValidationLevel.L3_TOLERANCE_BOUNDED,
             passed=passed,
             details=details,
-            duration_seconds=(datetime.utcnow() - started).total_seconds(),
+            duration_seconds=(utc_now() - started).total_seconds(),
         )
 
     def _check_l4_strict_determinism(
@@ -308,7 +309,7 @@ class Validator:
         source: dict | None,
         target: dict | None,
     ) -> ValidationCheck:
-        started = datetime.utcnow()
+        started = utc_now()
         details = {"bitwise_equal": False}
         passed = False
 
@@ -321,7 +322,7 @@ class Validator:
             level=ValidationLevel.L4_STRICT,
             passed=passed,
             details=details,
-            duration_seconds=(datetime.utcnow() - started).total_seconds(),
+            duration_seconds=(utc_now() - started).total_seconds(),
         )
 
     def _check_ownership(
@@ -330,7 +331,7 @@ class Validator:
         expected_epoch: int | None,
         lineage: dict | None,
     ) -> ValidationCheck:
-        started = datetime.utcnow()
+        started = utc_now()
         epoch_match = (
             True if expected_epoch is None else (execution_epoch == expected_epoch)
         )
@@ -353,7 +354,7 @@ class Validator:
             level=ValidationLevel.L4_OWNERSHIP,
             passed=bool(epoch_match and lineage_valid),
             details=details,
-            duration_seconds=(datetime.utcnow() - started).total_seconds(),
+            duration_seconds=(utc_now() - started).total_seconds(),
         )
 
     def _compute_overall(

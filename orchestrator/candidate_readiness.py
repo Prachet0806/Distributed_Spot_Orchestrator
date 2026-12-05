@@ -1,4 +1,5 @@
 from __future__ import annotations
+from common_time import utc_now
 
 import logging
 import uuid
@@ -52,7 +53,7 @@ class IAMReadiness:
     kms_access_verified: bool = False
     instance_profile_ready: bool = False
     policy_attached: bool = False
-    observed_at: datetime = field(default_factory=datetime.utcnow)
+    observed_at: datetime = field(default_factory=utc_now)
 
     def is_ready(self) -> bool:
         return all(
@@ -71,7 +72,7 @@ class NetworkReadiness:
     subnet_available: bool = False
     security_groups_ready: bool = False
     eni_attachable: bool = False
-    observed_at: datetime = field(default_factory=datetime.utcnow)
+    observed_at: datetime = field(default_factory=utc_now)
 
     def is_ready(self) -> bool:
         return all(
@@ -89,7 +90,7 @@ class StorageReadiness:
     checkpoint_bucket_accessible: bool = False
     ebs_attachable: bool = False
     snapshot_creation_verified: bool = False
-    observed_at: datetime = field(default_factory=datetime.utcnow)
+    observed_at: datetime = field(default_factory=utc_now)
     snapshot_not_required: bool = False
 
     def is_ready(self) -> bool:
@@ -121,7 +122,7 @@ class ReadinessAssessment:
     storage_readiness: StorageReadiness
     artifact_available: bool = False
     runtime_ready: bool = False
-    assessed_at: datetime = field(default_factory=datetime.utcnow)
+    assessed_at: datetime = field(default_factory=utc_now)
     assessor_version: str = "v2-1"
     snapshot_version: str = "1.0"
 
@@ -193,7 +194,7 @@ class ReadinessEngine:
             storage_readiness=storage_ready,
             artifact_available=artifact_available,
             runtime_ready=runtime_check.status == ReadinessStatus.READY,
-            assessed_at=datetime.utcnow(),
+            assessed_at=utc_now(),
             assessor_version="v2-1",
             snapshot_version="1.0",
         )
@@ -313,7 +314,7 @@ class ReadinessEngine:
         return CapacityEvidence(
             status=CapacityStatus.AVAILABLE,
             source=EvidenceSource.HISTORICAL_PROVISIONING,
-            observed_at=datetime.utcnow(),
+            observed_at=utc_now(),
             confidence=0.8,
             provisioning_success_rate=0.9,
             sample_count=10,

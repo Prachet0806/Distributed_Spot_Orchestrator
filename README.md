@@ -1,15 +1,30 @@
-# Spot Market Arbitrage Cluster
+# Spot Orchestrator
 
-![Python](https://img.shields.io/badge/python-3.10%2B-blue?logo=python&logoColor=white)
-![Terraform](https://img.shields.io/badge/terraform-1.5%2B-purple?logo=terraform)
-![AWS](https://img.shields.io/badge/AWS-EC2%20Spot%20%7C%20S3%20%7C%20DynamoDB-orange?logo=amazon-aws)
-![License](https://img.shields.io/badge/license-MIT-green)
+*Distributed_Spot_Orchestrator · V2*
 
-Experimental control plane for cost-aware placement and migration of reviewed,
-checkpointable CPU batch jobs. V2 provides admission, placement, durable plans,
-checkpoint transfer, fencing, validation, cancellation and result retrieval.
-It does not guarantee exactly-once execution or unattended general-purpose
-compute.
+A control plane for placing and migrating checkpointable batch jobs across spot capacity that **treats missing evidence as unhealthy**. It does not migrate, retry, or terminate on a guess.
+
+```mermaid
+flowchart LR
+  O[Observe capacity and job] --> E[Estimate cost and risk]
+  E --> P[Policy and recovery priority]
+  P --> L[Lease-holding controller]
+  L --> F[Fence old epoch and verify termination]
+  F --> M[Transfer checkpoint and validate]
+  M --> O
+  U[Unknown outcome] --> Q[Query or quarantine]
+  L --> U
+```
+
+**What's different**
+
+- **One writer, fenced.** One lease-holding controller owns mutations. Migration advances only after the old epoch is invalidated and the source is verified terminated. *Tradeoff: a slower single writer favors safety over availability.*
+- **Unknown outcomes are never retried blindly.** The controller queries or quarantines them. *Tradeoff: some jobs wait for an operator.*
+- **Cost logic cannot override recovery.** Observation, estimation, economics, policy, execution, and validation are separate; deadline-driven recovery outranks arbitrage.
+
+**Evidence:** CP1–CP3 passed locally, including 10/10 native Ubuntu guest CRIU migrations for one pinned workload/runtime pair. The repository has 42 Python test modules; local validation runs pytest, a service lab, and `terraform validate`.
+
+**Not claimed:** Exactly-once execution, billed savings, live AWS behavior, or production readiness. CP4–CP6 remain open.
 
 ## Status
 

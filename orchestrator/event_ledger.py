@@ -1,6 +1,7 @@
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
+from botocore.exceptions import ClientError
 from enum import Enum
 
 logger = logging.getLogger(__name__)
@@ -18,7 +19,7 @@ class EventLedgerEntry:
     event_id: str
     consumer_id: str
     status: ProcessingStatus = ProcessingStatus.PENDING
-    received_at: datetime = field(default_factory=datetime.utcnow)
+    received_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     processed_at: datetime | None = None
     attempt_count: int = 0
     last_error: str | None = None
@@ -40,14 +41,14 @@ class EventLedger:
                         "event_id": event_id,
                         "consumer_id": consumer_id,
                         "status": "PENDING",
-                        "received_at": datetime.utcnow().isoformat(),
+                        "received_at": datetime.now(timezone.utc).isoformat(),
                         "attempt_count": 0,
                     },
                     ConditionExpression="attribute_not_exists(event_id) AND attribute_not_exists(consumer_id)",
                 )
                 return True
-            except Exception as e:
-                if "ConditionalCheckFailedException" in str(e):
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
                     return False
                 raise
         else:
@@ -85,14 +86,14 @@ class EventLedger:
                 ExpressionAttributeNames={"#s": "status"},
                 ExpressionAttributeValues={
                     ":c": "COMPLETED",
-                    ":t": datetime.utcnow().isoformat(),
+                    ":t": datetime.now(timezone.utc).isoformat(),
                 },
             )
         else:
             entry = self._local_cache.get(event_id, {}).get(consumer_id)
             if entry:
                 entry.status = ProcessingStatus.COMPLETED
-                entry.processed_at = datetime.utcnow()
+                entry.processed_at = datetime.now(timezone.utc)
 
     def mark_failed(self, event_id: str, consumer_id: str, error: str):
         if self.dynamodb:

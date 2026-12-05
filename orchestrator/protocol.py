@@ -1,3 +1,4 @@
+from common_time import utc_now
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -65,7 +66,7 @@ class Command:
             execution_epoch=kwargs["execution_epoch"],
             migration_id=kwargs["migration_id"],
             correlation_id=kwargs["correlation_id"],
-            issued_at=datetime.utcnow(),
+            issued_at=utc_now(),
             deadline=kwargs.get("deadline"),
             payload=kwargs.get("payload", {}),
         )
@@ -108,7 +109,7 @@ class Operation:
     operation_id: str
     command_id: str
     state: OperationState = OperationState.ISSUED
-    started_at: datetime = field(default_factory=datetime.utcnow)
+    started_at: datetime = field(default_factory=utc_now)
     completed_at: datetime | None = None
     result: Any = None
     error: str | None = None
@@ -119,17 +120,17 @@ class Operation:
 
     def mark_succeeded(self, result: Any = None):
         self.state = OperationState.SUCCEEDED
-        self.completed_at = datetime.utcnow()
+        self.completed_at = utc_now()
         self.result = result
 
     def mark_failed(self, error: str):
         self.state = OperationState.FAILED
-        self.completed_at = datetime.utcnow()
+        self.completed_at = utc_now()
         self.error = error
 
     def mark_unknown(self, error: str = None):
         self.state = OperationState.UNKNOWN
-        self.completed_at = datetime.utcnow()
+        self.completed_at = utc_now()
         self.error = error
 
 
@@ -148,7 +149,7 @@ class Event:
 
     @classmethod
     def create(cls, event_type: EventType, **kwargs) -> "Event":
-        now = datetime.utcnow()
+        now = utc_now()
         return cls(
             event_id=str(uuid.uuid4()),
             event_type=event_type,
@@ -229,7 +230,7 @@ class Query:
     correlation_id: str
     job_id: str | None = None
     migration_id: str | None = None
-    issued_at: datetime = field(default_factory=datetime.utcnow)
+    issued_at: datetime = field(default_factory=utc_now)
     deadline: datetime | None = None
     parameters: dict[str, Any] = field(default_factory=dict)
 
@@ -241,7 +242,7 @@ class Query:
             correlation_id=kwargs["correlation_id"],
             job_id=kwargs.get("job_id"),
             migration_id=kwargs.get("migration_id"),
-            issued_at=datetime.utcnow(),
+            issued_at=utc_now(),
             deadline=kwargs.get("deadline"),
             parameters=kwargs.get("parameters", {}),
         )
@@ -283,7 +284,7 @@ class StateTransition:
     expected_version: int
     transition: dict[str, Any]
     actor: str
-    timestamp: datetime = field(default_factory=datetime.utcnow)
+    timestamp: datetime = field(default_factory=utc_now)
     execution_epoch: int | None = None
 
 
