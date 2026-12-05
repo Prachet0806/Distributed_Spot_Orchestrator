@@ -29,6 +29,7 @@ def test_refreshes_token_before_expiry(monkeypatch, tmp_path):
     fetch = Mock(side_effect=lambda: next(tokens))
     monkeypatch.setattr(spot_interrupt, "_fetch_imds_v2_token", fetch)
     monkeypatch.setattr(spot_interrupt, "_get_spot_instance_action", get_action)
+    monkeypatch.setattr(spot_interrupt, "_get_metadata", Mock(side_effect=_http_error(404)))
     monkeypatch.setattr(spot_interrupt.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(spot_interrupt.time, "sleep", sleep)
 
@@ -63,3 +64,25 @@ def test_retries_with_fresh_token_after_401(monkeypatch, tmp_path):
     assert spot_interrupt.monitor_spot_interruption(str(flag))
     assert seen == ["rejected", "fresh"]
     assert json.loads(flag.read_text())["action"] == "terminate"
+
+
+def test_rebalance_does_not_stop_polling_for_interruption(monkeypatch, tmp_path):
+    flag = tmp_path / "flags" / "notice"
+    monkeypatch.setattr(spot_interrupt, "_fetch_imds_v2_token", lambda: "token")
+    monkeypatch.setattr(
+        spot_interrupt, "_get_spot_instance_action",
+        Mock(side_effect=[_http_error(404), '{"action":"stop"}']),
+    )
+    monkeypatch.setattr(
+        spot_interrupt, "_get_metadata",
+        Mock(return_value='{"noticeTime":"2026-12-05T12:00:00Z"}'),
+    )
+
+    def check_rebalance(_):
+        assert not flag.exists()
+        recommendation = flag.with_suffix(".rebalance")
+        assert json.loads(recommendation.read_text())["kind"] == "rebalance"
+
+    monkeypatch.setattr(spot_interrupt.time, "sleep", check_rebalance)
+    assert spot_interrupt.monitor_spot_interruption(str(flag))
+    assert json.loads(flag.read_text())["action"] == "stop"

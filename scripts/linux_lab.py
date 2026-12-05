@@ -7,6 +7,8 @@ The filesystem object service proves bytes/integrity, not AWS KMS or IAM.
 import argparse
 import hashlib
 import json
+import logging
+import math
 import os
 import shlex
 import shutil
@@ -17,6 +19,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -44,12 +47,117 @@ def wait_completion(path, timeout):
     raise TimeoutError(f"no valid completion receipt at {path}")
 
 
+def eventbridge_interruption(endpoint, registry):
+    """Publish a synthetic native notice and consume it with IMDS reads disabled."""
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    import boto3
+    from common_time import utc_now
+    from orchestrator import interruption_ingestion
+    from orchestrator.control_plane_lease import ControlPlaneLease
+    from orchestrator.event_dispatcher import EventDispatcher
+    from orchestrator.main import _job_regime
+    from orchestrator.policy_engine import MigrationRegime
+    from orchestrator.spot_notices import SpotNoticeQueues
+
+    region = "us-east-1"
+    session = boto3.Session(
+        region_name=region, aws_access_key_id="testing", aws_secret_access_key="testing"
+    )
+    events = session.client("events", endpoint_url=endpoint)
+    sqs = session.client("sqs", endpoint_url=endpoint)
+    account = session.client("sts", endpoint_url=endpoint).get_caller_identity()["Account"]
+    name = "linux-spot-notice-" + uuid4().hex[:12]
+    url = sqs.create_queue(QueueName=name)["QueueUrl"]
+    kind = "EC2 Spot Instance Interruption Warning"
+    lease = ControlPlaneLease()
+    assert lease.acquire()
+
+    def deny_worker_poll(*args, **kwargs):
+        raise AssertionError("interruption detection attempted worker SSH")
+
+    try:
+        arn = sqs.get_queue_attributes(
+            QueueUrl=url, AttributeNames=["QueueArn"]
+        )["Attributes"]["QueueArn"]
+        events.put_rule(Name=name, EventPattern=json.dumps({
+            "source": ["aws.ec2"], "detail-type": [kind],
+        }))
+        result = events.put_targets(Rule=name, Targets=[{"Id": "sqs", "Arn": arn}])
+        assert result["FailedEntryCount"] == 0, result
+        job = registry.get("fixture")
+        assert "spot_notice" not in job
+        sent = events.put_events(Entries=[{
+            "Source": "aws.ec2", "DetailType": kind, "Time": utc_now(),
+            "Detail": json.dumps({
+                "instance-id": job["instance_id"], "instance-action": "terminate",
+            }),
+        }])
+        assert sent["FailedEntryCount"] == 0, sent
+        queues = SpotNoticeQueues({region: (sqs, url)}, account)
+        until = time.monotonic() + 5
+        while not job.get("spot_notice") and time.monotonic() < until:
+            [job] = queues.poll([job], registry, lease.assert_fresh)
+            if not job.get("spot_notice"):
+                time.sleep(0.1)
+        assert job.get("spot_notice"), "EventBridge warning did not reach the registry"
+        context = SimpleNamespace(values={
+            "args": SimpleNamespace(migrate=True, check_spot_flag=False),
+            "_ingestion": interruption_ingestion, "_transport_for": deny_worker_poll,
+            "_cpr_lease": lease, "_seen_interruptions": set(),
+            "event_dispatcher": EventDispatcher(), "registry": registry,
+            "cfg": {"dynamodb_region": region}, "load_v2_baseline": lambda: {},
+            "log": logging.getLogger(__name__),
+        })
+        _, regime, event = _job_regime(job, region, context)
+        assert regime == MigrationRegime.EMERGENCY
+        assert event.payload["flag_source"] == "eventbridge"
+        return event, sent["Entries"][0]["EventId"]
+    finally:
+        lease.release()
+        events.remove_targets(Rule=name, Ids=["sqs"])
+        events.delete_rule(Name=name)
+        sqs.delete_queue(QueueUrl=url)
+
+
+def measured_phase_durations(directory, evidence):
+    """Use the observed maximum per phase for the matching native lab profile."""
+    samples = [
+        json.loads(path.read_text())
+        for path in sorted(Path(directory).glob("pair-*-migration/linux-evidence.json"))
+    ]
+    if len(samples) < 3 or any(
+        sample.get("outcome") != "SUCCESS"
+        or not sample.get("final_output_equivalent")
+        or any(sample.get(key) != evidence.get(key) for key in (
+            "kernel", "criu_sha256", "control_digest", "workload_sha256", "hardened",
+        ))
+        for sample in samples
+    ):
+        raise ValueError("Timing evidence requires three successful matching lab migrations")
+    phases = (
+        "prechecking", "checkpointing", "persisting", "provisioning", "transferring",
+        "restoring", "fencing", "validating", "activating", "finalizing",
+    )
+    return {
+        phase: max(1, math.ceil(max(sample["phase_seconds"][phase] for sample in samples)))
+        for phase in phases
+    }, len(samples)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", default="lab-results")
     parser.add_argument("--ticks", type=int, default=500)
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--cli", action="store_true")
+    parser.add_argument("--eventbridge-interruption", action="store_true")
+    parser.add_argument("--emergency-timing-evidence", type=Path)
+    parser.add_argument(
+        "--default-safety-margin", action="store_true",
+        help="Use the production planner margin in the local EventBridge drill",
+    )
     parser.add_argument("--exhaust-restored", choices=["bytes", "inodes"])
     parser.add_argument(
         "--recover", choices=["resume-source", "finalize-target", "fail"]
@@ -73,6 +181,17 @@ def main():
         ],
     )
     args = parser.parse_args()
+    if args.default_safety_margin and not args.eventbridge_interruption:
+        parser.error("--default-safety-margin requires --eventbridge-interruption")
+    if args.emergency_timing_evidence and not args.eventbridge_interruption:
+        parser.error("--emergency-timing-evidence requires --eventbridge-interruption")
+    if args.eventbridge_interruption:
+        if not args.hardened or args.baseline or args.lose_response or args.recover:
+            parser.error("--eventbridge-interruption requires --hardened and a normal migration run")
+        endpoint = urlsplit(os.environ.get("SPOT_TEST_ENDPOINT", ""))
+        if endpoint.scheme != "http" or endpoint.hostname != "127.0.0.1":
+            parser.error("the EventBridge drill requires a loopback Floci endpoint")
+        args.cli = True
     args.cli = args.cli or bool(args.recover)
     if args.ticks < 200:
         parser.error(
@@ -214,6 +333,14 @@ def main():
                         if args.hardened
                         else ""
                     )
+                    + (
+                        # /proc is mounted inside this disposable PID namespace.
+                        # Leave the target's low PID range available to its own
+                        # SSH helpers and restore the source workload above it.
+                        "echo 10000 > /proc/sys/kernel/ns_last_pid\n"
+                        if name == "source"
+                        else ""
+                    )
                     + f"exec /usr/sbin/sshd -D -e -f {config}\n"
                 )
                 log = (directory / "server.log").open("w")
@@ -323,10 +450,12 @@ def main():
                 services.cli(
                     "recover", "--name", "fixture", "--action", "fail", success=False
                 )
+            source_instance = "i-00000000000000001" if args.eventbridge_interruption else "source"
+            source_region = "us-east-1" if args.eventbridge_interruption else "source"
             specification = {
                 "operation_id": "launch-local",
                 "job_id": "fixture",
-                "instance_id": "source",
+                "instance_id": source_instance,
                 "execution_epoch": 0,
                 "script": "workload.py",
                 "environment": {},
@@ -419,23 +548,23 @@ def main():
             register(
                 "fixture",
                 state="RUNNING",
-                region="source",
+                region=source_region,
                 public_ip="source",
-                instance_id="source",
+                instance_id=source_instance,
                 pid=identity["pid"],
                 process_start=identity["process_start"],
             )
             plans, checkpoints, audit, operations = (
-                PlanStore("lab-plans", dynamodb_resource=services.resource)
+                PlanStore(services.tables["plans"], dynamodb_resource=services.resource)
                 if services
                 else PlanStore(),
-                CheckpointStore("lab-checkpoints", dynamodb_resource=services.resource)
+                CheckpointStore(services.tables["checkpoints"], dynamodb_resource=services.resource)
                 if services
                 else CheckpointStore(),
-                AuditStore("lab-audit", dynamodb_resource=services.resource)
+                AuditStore(services.tables["audit"], dynamodb_resource=services.resource)
                 if services
                 else AuditStore(),
-                OperationStore("lab-operations", dynamodb_resource=services.resource)
+                OperationStore(services.tables["operations"], dynamodb_resource=services.resource)
                 if services
                 else OperationStore(),
             )
@@ -483,11 +612,12 @@ def main():
 
             class Provisioner:
                 def terminate_owned(self, instance_id, region, job_id):
-                    assert instance_id in {"source", "target"} and job_id == "fixture"
-                    receipt = lab / (instance_id + "-retired.json")
+                    assert instance_id in {source_instance, "target"} and job_id == "fixture"
+                    host = "source" if instance_id == source_instance else "target"
+                    receipt = lab / (host + "-retired.json")
                     if receipt.exists():
                         return json.loads(receipt.read_text())
-                    if instance_id == "source":
+                    if host == "source":
                         pid, start_id = identity["pid"], identity["process_start"]
                     else:
                         context = vars(coordinator._execution_state)
@@ -497,7 +627,7 @@ def main():
                         )
                     prefix = "python3 -I /opt/spot-worker-control/control_entry.py process-control "
                     suffix = f" --pid {pid} --start {start_id}"
-                    transport = transports[instance_id]
+                    transport = transports[host]
                     response = transport.run_command(prefix + "verify" + suffix)
                     assert response["returncode"] == 0
                     if not json.loads(response["stdout"])["process_dead"]:
@@ -511,7 +641,7 @@ def main():
                     receipt.write_text(
                         json.dumps({"instance_id": instance_id, "process_dead": True})
                     )
-                    if args.lose_response == "cleanup" and instance_id == "source":
+                    if args.lose_response == "cleanup" and host == "source":
                         lost_commands.append("cleanup")
                         raise ConnectionError(
                             "lab dropped verified worker retirement response"
@@ -532,7 +662,7 @@ def main():
             class Cleanup:
                 def cleanup_migration(self, plan, operations, **kwargs):
                     if kwargs.get("outcome") == "SUCCESS":
-                        provisioner.terminate_owned("source", "source", "fixture")
+                        provisioner.terminate_owned(source_instance, source_region, "fixture")
                         return ["source_process"]
                     return []
 
@@ -561,28 +691,84 @@ def main():
                 evidence["checks"].append({"target_stopped_before_activation": stopped})
                 return {"passed": stopped}
 
-            decision = PolicyDecision(
-                Decision.MIGRATE,
-                MigrationRegime.ARBITRAGE,
-                "local fixture",
-                "target",
-                0.9,
-                {},
-            )
             estimate = WorkloadEstimator(EstimatorConfig()).estimate(
                 "fixture", 0, "long", None
             )
-            plan = MigrationPlanner().create_plan(
+            regime = MigrationRegime.ARBITRAGE
+            feasibility = absolute_deadline = None
+            planner = MigrationPlanner()
+            if args.eventbridge_interruption:
+                from datetime import datetime
+                from orchestrator.deadlines import remaining_budget_seconds
+                from orchestrator.recovery_feasibility import (
+                    FeasibilityStatus, PlanStepDuration, RecoveryFeasibility,
+                )
+
+                phase_estimates = {
+                    "checkpointing": 8, "persisting": 5, "provisioning": 1,
+                    "transferring": 5, "restoring": 10, "validating": 5,
+                }
+                timing_samples = 0
+                if args.emergency_timing_evidence:
+                    phase_estimates, timing_samples = measured_phase_durations(
+                        args.emergency_timing_evidence, evidence,
+                    )
+                event, provider_event_id = eventbridge_interruption(
+                    os.environ["SPOT_TEST_ENDPOINT"], registry
+                )
+                regime = MigrationRegime.EMERGENCY
+                absolute_deadline = datetime.fromisoformat(event.payload["absolute_deadline"])
+                budget = remaining_budget_seconds(absolute_deadline)
+                assert budget >= 80
+                # Both workers are prestarted local guests. Use lab estimates
+                # instead of AWS provisioning and cross-region transfer budgets.
+                steps = [
+                    PlanStepDuration(name, seconds, 0.9)
+                    for name, seconds in phase_estimates.items()
+                ]
+                if not args.default_safety_margin:
+                    planner = MigrationPlanner(safety_margin_seconds=5)
+                safety_margin = planner.safety_margin_seconds
+                feasibility = RecoveryFeasibility(
+                    FeasibilityStatus.FEASIBLE, budget, sum(s.estimated_seconds for s in steps),
+                    safety_margin, budget, steps, ["Prestarted local guest workers"], 0.9, 0.9,
+                    event.occurred_at,
+                )
+                evidence["interruption"] = {
+                    "source": event.payload["flag_source"],
+                    "provider_event_id": provider_event_id,
+                    "event_id": event.event_id,
+                    "imds_polling": False,
+                    "registry_notice": registry.get("fixture")["spot_notice"],
+                    "absolute_deadline": absolute_deadline.isoformat(),
+                    "regime": regime.value,
+                    "safety_margin_seconds": safety_margin,
+                    "available_at_planning_seconds": budget,
+                    "uses_default_safety_margin": args.default_safety_margin,
+                    "timing_sample_count": timing_samples,
+                    "phase_estimates_seconds": phase_estimates,
+                }
+            decision = PolicyDecision(
+                Decision.RECOVER if feasibility else Decision.MIGRATE,
+                regime, "EventBridge interruption" if feasibility else "local fixture",
+                "target", 0.9, {},
+            )
+            plan = planner.create_plan(
                 "fixture",
                 0,
-                MigrationRegime.ARBITRAGE,
+                regime,
                 decision,
                 "source",
                 "target",
                 estimate,
+                recovery_feasibility=feasibility,
+                absolute_deadline=absolute_deadline,
                 source_identity=registry.get("fixture"),
             )
             _admit_plan_to_store(plans, plan)
+            if args.eventbridge_interruption:
+                assert plan.absolute_deadline == absolute_deadline
+                evidence["interruption"]["plan_id"] = plan.plan_id
 
             def fence(action):
                 result = source.run_command(
@@ -640,7 +826,22 @@ def main():
                     coordinator._execute_fencing = interrupt_boundary
                 else:
                     coordinator.activation_handler = interrupt_boundary
-            outcome = coordinator.execute_plan(plan)
+            phase_seconds = {}
+            phase_started = start
+
+            def record_phase(old, new):
+                nonlocal phase_started
+                if old.value != "PLANNED":
+                    now = time.monotonic()
+                    name = old.value.lower()
+                    phase_seconds[name] = phase_seconds.get(name, 0) + now - phase_started
+                    phase_started = now
+
+            outcome = coordinator.execute_plan(plan, record_phase)
+            execution_elapsed = time.monotonic() - start
+            if outcome.current_state.value == "SUCCESS":
+                phase_seconds["finalizing"] += time.monotonic() - phase_started
+                evidence["phase_seconds"] = phase_seconds
             _mark_plan_outcome(
                 plans,
                 plan,
@@ -735,6 +936,8 @@ def main():
                 )
                 evidence.update(
                     outcome=outcome.current_state.value,
+                    elapsed_to_rejection_seconds=execution_elapsed,
+                    deadline_exceeded=outcome.deadline_exceeded,
                     failed_step=outcome.operations[-1].step_name
                     if outcome.operations
                     else None,
@@ -780,6 +983,9 @@ def main():
                     for r in audit.list_by_job("fixture")
                 ],
             )
+            if args.eventbridge_interruption:
+                assert "FENCE_CONFIRMED" in evidence["audit_events"]
+                evidence["source_fence_receipt"] = fence("verify")
             # Complete the real restored process and compare its deterministic
             # output with an uninterrupted run of exactly the same work.
             completion_path = lab / completed_host / "workspace/completion.json"

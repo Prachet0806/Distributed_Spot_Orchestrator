@@ -4,7 +4,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from threading import RLock
 
-from storage.registry_contract import validate_job_record
+from storage.registry_contract import RegistryConflict, validate_job_record
 from storage.v2_transitions import is_v2_transition_allowed
 
 
@@ -72,12 +72,12 @@ class MemoryRegistry:
             if not allowed:
                 raise RuntimeError(f"Invalid state transition: {current} -> {to_state}")
             if expected_version is not None and expected_version != record["version"]:
-                raise RuntimeError(f"Optimistic lock failed for job_id {job_id}")
+                raise RegistryConflict(f"Optimistic lock failed for job_id {job_id}")
             if (
                 expected_epoch is not None
                 and expected_epoch != record["execution_epoch"]
             ):
-                raise RuntimeError(f"Epoch conflict for {job_id}")
+                raise RegistryConflict(f"Epoch conflict for {job_id}")
             active = record["active_migration_id"]
             if to_state == "MIGRATING":
                 if active and active_migration_id and active != active_migration_id:

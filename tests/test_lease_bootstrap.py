@@ -92,6 +92,41 @@ def test_lost_lease_fences_holder():
     assert a.heartbeat() is False and not a.is_holder()
 
 
+@pytest.mark.parametrize("jump", [-20.0, 20.0])
+def test_wall_clock_step_fences_holder_and_blocks_renewal(jump):
+    wall, monotonic = _Clock(), _Clock()
+    lease = ControlPlaneLease(
+        LeaseStore(), wall_clock=wall, monotonic_clock=monotonic,
+    )
+    assert lease.acquire()
+    monotonic.advance(15)
+    wall.advance(15 + jump)
+    with pytest.raises(RuntimeError, match="lease is not fresh"):
+        lease.assert_fresh()
+    assert not lease.heartbeat()
+
+
+def test_maximum_opposing_clock_offsets_do_not_overlap():
+    elapsed = [0]
+    store = LeaseStore()
+    slow = ControlPlaneLease(
+        store, wall_clock=lambda: 100 - 2 + elapsed[0],
+        monotonic_clock=lambda: elapsed[0],
+    )
+    fast = ControlPlaneLease(
+        store, wall_clock=lambda: 100 + 2 + elapsed[0],
+        monotonic_clock=lambda: elapsed[0],
+    )
+    assert slow.acquire()
+    elapsed[0] = 44.99
+    assert not fast.acquire()
+    slow.assert_fresh()
+    elapsed[0] = 45
+    assert fast.acquire()
+    with pytest.raises(RuntimeError, match="lease is not fresh"):
+        slow.assert_fresh()
+
+
 def test_lease_dynamo_uses_conditional_writes():
     table = _FakeTable()
     store = LeaseStore(

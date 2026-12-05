@@ -9,7 +9,7 @@ from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
 from storage.backend import decode, encode
-from storage.registry_contract import validate_job_record
+from storage.registry_contract import RegistryConflict, validate_job_record
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +158,7 @@ class DynamoRegistry:
                 current_version = current_item.get("version", 0)
             current_epoch = current_item.get("execution_epoch", 0) or 0
             if expected_epoch is not None and expected_epoch != current_epoch:
-                raise RuntimeError(
+                raise RegistryConflict(
                     f"Epoch conflict for {job_id}: expected {expected_epoch}, "
                     f"found {current_epoch}"
                 )
@@ -236,9 +236,9 @@ class DynamoRegistry:
             except ClientError as e:
                 if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
                     get_metrics().inc("dynamodb_update_conflict_total")
-                    raise RuntimeError(f"Optimistic lock failed for job_id {job_id}")
+                    raise RegistryConflict(f"Optimistic lock failed for job_id {job_id}") from e
                 get_metrics().inc("dynamodb_update_error_total")
-                raise RuntimeError(f"Dynamo update failed: {e}")
+                raise RuntimeError(f"Dynamo update failed: {e}") from e
             out = dict(current_item)
             out.update(
                 {

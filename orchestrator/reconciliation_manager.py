@@ -216,7 +216,7 @@ class ReconciliationManager:
             try:
                 return list(list_active())
             except Exception:
-                pass
+                logger.exception("Active job lookup failed; checking indexed states")
         list_by_state = getattr(self.registry, "list_by_state", None)
         if callable(list_by_state):
             jobs: list[dict] = []
@@ -230,6 +230,7 @@ class ReconciliationManager:
                 try:
                     jobs.extend(list_by_state(state))
                 except Exception:
+                    logger.exception("Could not enumerate reconciliation jobs in state %s", state)
                     continue
             return jobs
         return []
@@ -459,7 +460,8 @@ class ReconciliationManager:
         try:
             self.transition_finding(finding.finding_id, FindingStatus.ACKNOWLEDGED)
         except Exception:
-            pass
+            logger.exception("Could not acknowledge finding %s", finding.finding_id)
+            return
 
         if finding.mismatch_type in OWNERSHIP_GATE_TYPES:
             self._set_reconciliation_gate(finding)
@@ -487,7 +489,8 @@ class ReconciliationManager:
         try:
             self.transition_finding(finding.finding_id, FindingStatus.REMEDIATING)
         except Exception:
-            pass
+            logger.exception("Could not record remediation for finding %s", finding.finding_id)
+            return
         request = RemediationRequest(
             request_id=f"REM-{uuid.uuid4().hex[:12]}",
             finding_id=finding.finding_id,
@@ -508,7 +511,8 @@ class ReconciliationManager:
         try:
             self.transition_finding(finding.finding_id, FindingStatus.REMEDIATING)
         except Exception:
-            pass
+            logger.exception("Automatic cleanup blocked for finding %s", finding.finding_id)
+            return
         action = finding.recommended_remediation.get("type", "")
         ok = False
         try:
@@ -541,7 +545,7 @@ class ReconciliationManager:
                 FindingStatus.RESOLVED if ok else FindingStatus.ESCALATED,
             )
         except Exception:
-            pass
+            logger.exception("Cleanup outcome unrecorded for finding %s", finding.finding_id)
 
     def resolve_finding(self, finding_id: str):
         finding = self._findings[finding_id]
@@ -555,7 +559,7 @@ class ReconciliationManager:
         try:
             self.transition_finding(finding.finding_id, FindingStatus.ESCALATED)
         except Exception:
-            pass
+            logger.exception("Could not record escalation for finding %s", finding.finding_id)
         logger.error(
             f"ESCALATION: {finding.mismatch_type.value} for job {finding.job_id} - manual intervention required"
         )

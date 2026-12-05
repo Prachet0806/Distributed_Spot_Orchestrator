@@ -6,7 +6,9 @@ Uses production dispatch/maintenance; blocked provider work is simulated.
 import argparse
 import json
 import math
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -15,10 +17,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from orchestrator.job_dispatcher import BackgroundMaintenance, JobDispatcher
 
 
+def start_fixture_processes(directory, processes):
+    """Run ten independent fixture workloads during the scheduler probe."""
+    script = (
+        "from worker.jobs.fixture import run; import sys; "
+        "run(total_ticks=150, work_per_tick=500, sleep_per_tick=0.025, "
+        "persist_every=10, progress_path=sys.argv[1])"
+    )
+    progress = [Path(directory) / f"job-{i}.json" for i in range(10)]
+    for path in progress:
+        processes.append(subprocess.Popen(
+            [sys.executable, "-c", script, str(path)],
+            cwd=Path(__file__).resolve().parents[1],
+        ))
+    deadline = time.monotonic() + 5
+    while not all(path.exists() for path in progress) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert all(path.exists() for path in progress), "fixture workloads did not start"
+    assert all(process.poll() is None for process in processes)
+    return progress
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", type=int, default=30)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--fixture-processes", action="store_true")
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("rounds must be positive")
@@ -29,7 +53,11 @@ def main():
         normal_started = [threading.Event() for _ in range(8)]
         emergency_started = [threading.Event() for _ in range(2)]
         maintenance_started = threading.Event()
+        processes = []
+        temp = tempfile.TemporaryDirectory() if args.fixture_processes else None
         try:
+            if temp:
+                progress = start_fixture_processes(temp.name, processes)
 
             def busy(event):
                 event.set()
@@ -69,10 +97,22 @@ def main():
             assert not dispatcher.submit(
                 "overflow-emergency", lambda: None, emergency=True
             )
+            if temp:
+                assert all(process.poll() is None for process in processes)
+                assert all(process.wait(timeout=15) == 0 for process in processes)
+                assert all(
+                    json.loads(path.read_text())["tick"] == 150 for path in progress
+                )
         finally:
             release.set()
             dispatcher.close()
             maintenance.close()
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            if temp:
+                temp.cleanup()
         assert not dispatcher.errors and not maintenance.error
     values = sorted(latencies)
     report = {
@@ -81,6 +121,7 @@ def main():
         "rounds": args.rounds,
         "concurrent_jobs": 10,
         "overlapping_interruptions": 2,
+        "fixture_processes": 10 if args.fixture_processes else 0,
         "samples": values,
         "p95_seconds": values[math.ceil(0.95 * len(values)) - 1],
         "max_seconds": max(values),

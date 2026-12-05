@@ -1,8 +1,9 @@
 # System architecture
 
 **Status:** V2 architecture baseline. Delivery and qualification evidence live
-in the [roadmap](mvp-and-product-roadmap.md), [remediation ledger](p1-p2-remediation.md)
-and [runtime report](local-runtime-qualification.md).
+in the [checkpoint tracker](mvp-completion-checkpoints.md),
+[acceptance report](cp1-cp3-local-acceptance.md), and
+[remediation ledgers](p1-p2-remediation.md#current-release-gates).
 
 ## Purpose and scope
 

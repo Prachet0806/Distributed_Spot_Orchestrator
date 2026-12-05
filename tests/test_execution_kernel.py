@@ -20,6 +20,9 @@ from orchestrator.migration_planner import MigrationPlanner, MigrationState
 from orchestrator.models_v2 import PlanStepType
 from orchestrator.policy_engine import Decision, MigrationRegime, PolicyDecision
 from orchestrator.provisioner import EmulatedProvisioner
+from orchestrator.recovery_feasibility import (
+    FeasibilityStatus, PlanStepDuration, RecoveryFeasibility,
+)
 from orchestrator.transfer_manager import TransferManager
 from orchestrator.workload_estimator import WorkloadEstimate
 from storage.audit_store import AuditStore
@@ -241,6 +244,25 @@ def test_planner_serial_dag_chains():
     dag = planner.to_v2_dag(_plan())
     for prev, cur in zip(dag, dag[1:]):
         assert cur.depends_on == [prev.step_id]
+
+
+def test_emergency_plan_carries_admitted_phase_estimates_at_default_margin():
+    from common_time import utc_now
+
+    measured = {"prechecking": 2.0, "fencing": 3.0, "activating": 4.0,
+                "finalizing": 5.0}
+    feasibility = RecoveryFeasibility(
+        FeasibilityStatus.FEASIBLE, 100, 40, 30, 30,
+        [PlanStepDuration(phase, seconds, 0.9) for phase, seconds in measured.items()],
+        [], 0.9, 0.9, utc_now(),
+    )
+    plan = MigrationPlanner().create_plan(
+        "job-1", 0, MigrationRegime.EMERGENCY, _decision(),
+        "pool-s", "pool-t", _est(), recovery_feasibility=feasibility,
+    )
+    durations = {step.name: step.estimated_seconds for step in plan.steps}
+    assert all(durations[phase] == seconds for phase, seconds in measured.items())
+    assert plan.safety_margin_seconds == 30
 
 
 # -- coordinator happy paths --

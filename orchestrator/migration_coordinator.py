@@ -1777,14 +1777,16 @@ class MigrationCoordinator:
                 doc = self.checkpoint_store.get(state.checkpoint_id)
                 if doc.get("durability") in ("DURABLE", "VALIDATED"):
                     return True
+        except KeyError:
+            logger.debug("Checkpoint %s has no durable record", state.checkpoint_id)
         except Exception:
-            pass
+            logger.exception("Checkpoint durability lookup failed for %s", state.checkpoint_id)
         try:
             any_durable = getattr(self.checkpoint_store, "any_durable", None)
             if callable(any_durable):
                 return bool(any_durable(state.plan.job_id))
         except Exception:
-            pass
+            logger.exception("Durable checkpoint search failed for job %s", state.plan.job_id)
         return False
 
     def _handle_deadline_exceeded(self, reason: str):

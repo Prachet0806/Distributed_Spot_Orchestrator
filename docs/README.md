@@ -19,8 +19,9 @@
 - [MVP completion score and checkpoints](mvp-completion-checkpoints.md)
 - [CP1–CP3 native local acceptance](cp1-cp3-local-acceptance.md)
 - [P1/P2 remediation ledger](p1-p2-remediation.md)
+- [Audit remediation plan and evidence](medium-low-risk-remediation-plan.md)
 - [Operating the pilot](operating-the-pilot.md)
-- [Historical WSL runtime investigation](local-runtime-qualification.md) — diagnostic chronology; current native evidence is in the acceptance report.
+- [Historical WSL runtime investigation](local-runtime-qualification.md) — diagnostic chronology; current native evidence is in the CP1–CP3 report.
 - [Test catalogue](test-catalogue.md)
 - [Telemetry contract](telemetry-contract.md)
 - [AWS Terraform guide](../infra/aws/README.md)
@@ -29,7 +30,7 @@
 
 Documentation filenames use lowercase kebab-case. Component design files live
 under `component-design/`; ADR files retain their stable `ADR-###` identifiers.
-When sources differ, `protocol-specification.md` governs shared semantics, accepted ADRs
-govern decisions, and the roadmap/remediation/runtime records govern
-delivery status and evidence. Design documents do not establish deployment
-qualification.
+When sources differ, `protocol-specification.md` governs shared semantics,
+accepted ADRs govern decisions, and `mvp-completion-checkpoints.md` governs
+current release status. Acceptance reports hold qualification evidence;
+design documents do not establish deployment qualification.

@@ -5,6 +5,10 @@ from decimal import Decimal
 from storage.v2_transitions import JOB_TRANSITIONS
 
 
+class RegistryConflict(RuntimeError):
+    """A concurrent update invalidated the expected job version or epoch."""
+
+
 def validate_job_record(record):
     required = {"job_id", "state", "version", "execution_epoch", "active_migration_id"}
     missing = required - record.keys()

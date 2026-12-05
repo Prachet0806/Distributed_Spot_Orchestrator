@@ -792,6 +792,21 @@ def test_pending_handler_never_raises():
     assert row["admission_status"] == "provision-failed"
 
 
+def test_pending_admission_queries_lost_provision_response_without_relaunch():
+    from unittest.mock import Mock
+
+    handler, registry, provisioner, kwargs = _pending_deps(_pending_job())
+    provisioner.provision_from_pool = Mock(side_effect=TimeoutError("response lost"))
+    provisioner.get_operation_status = Mock(return_value={"state": "UNKNOWN"})
+    handler(registry.get("adm-1"), "adm-1", "us-east-1", **kwargs)
+    operation_id = registry.get("adm-1")["admission_operation_id"]
+    kwargs["now"] += 301
+    handler(registry.get("adm-1"), "adm-1", "us-east-1", **kwargs)
+    provisioner.provision_from_pool.assert_called_once()
+    provisioner.get_operation_status.assert_called_once_with(operation_id)
+    assert registry.get("adm-1")["admission_status"] == "provision-unresolved"
+
+
 def test_pending_lifecycle_in_real_registry(tmp_path):
     """PENDING rows move through the strict V2 emulation backend."""
     from orchestrator.admission import JobAdmissionManager, WorkloadContract

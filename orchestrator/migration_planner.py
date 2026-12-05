@@ -447,6 +447,9 @@ class MigrationPlanner:
         ]
 
         if regime == MigrationRegime.EMERGENCY and feasibility:
+            measured_durations = {
+                phase.name: phase.estimated_seconds for phase in feasibility.steps
+            }
             checkpoint_est = next(
                 (
                     s.estimated_seconds
@@ -516,6 +519,12 @@ class MigrationPlanner:
             steps.append(PlanStepDuration("activating", 10.0, 0.9))
             steps.append(PlanStepDuration("finalizing", 10.0, 0.9))
 
+            # Carry the evidence admitted by feasibility into execution.
+            # Missing phase estimates still use the conservative defaults.
+            for step in steps:
+                measured = measured_durations.get(step.name)
+                if measured is not None:
+                    step.estimated_seconds = measured
             return steps
 
         steps.extend(

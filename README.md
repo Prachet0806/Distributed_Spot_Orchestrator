@@ -22,15 +22,18 @@ flowchart LR
 - **Unknown outcomes are never retried blindly.** The controller queries or quarantines them. *Tradeoff: some jobs wait for an operator.*
 - **Cost logic cannot override recovery.** Observation, estimation, economics, policy, execution, and validation are separate; deadline-driven recovery outranks arbitrage.
 
-**Evidence:** CP1–CP3 passed locally, including 10/10 native Ubuntu guest CRIU migrations for one pinned workload/runtime pair. The repository has 42 Python test modules; local validation runs pytest, a service lab, and `terraform validate`.
+**Evidence:** CP1–CP3 passed locally, including 10/10 native Ubuntu guest CRIU migrations for one pinned workload/runtime pair. A CP4 rerun met the 20% overhead target for one fixture, but representative workload, ten-job real-effect load, risk calibration and endurance checks remain. CP5 must disposition the partial S16 pre-emption path. See the [checkpoint evidence](docs/mvp-completion-checkpoints.md). Local validation uses pytest, a service lab, and `terraform validate`.
 
-**Not claimed:** Exactly-once execution, billed savings, live AWS behavior, or production readiness. CP4–CP6 remain open.
+**Not claimed:** Exactly-once execution, billed savings, live AWS behavior, or production readiness. CP4 remains open pending representative load, risk calibration and a 24-hour soak; CP5 release freeze and CP6 live AWS acceptance are also open.
 
 ## Status
 
 CP1–CP3 passed locally, including 10/10 native Ubuntu guest migrations for one
-pinned workload/runtime pair. CP4 performance/endurance, CP5 release freeze and
-CP6 live AWS acceptance remain. AWS is the final MVP gate. Local evidence does
+pinned workload/runtime pair. A CP4 rerun met the overhead target for that
+fixture, but representative workload/load, risk calibration and endurance checks,
+CP5 release freeze
+(including S16 disposition) and CP6 live AWS acceptance remain. AWS is the
+final MVP gate. Local evidence does
 not prove deployed IAM/KMS/EC2/S3 behavior, billed savings or production
 readiness. See the [current acceptance report](docs/cp1-cp3-local-acceptance.md),
 [completion checkpoints](docs/mvp-completion-checkpoints.md),

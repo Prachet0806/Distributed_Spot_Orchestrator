@@ -46,7 +46,9 @@ resource "aws_s3_bucket_lifecycle_configuration" "checkpoints" {
     noncurrent_version_expiration {
       noncurrent_days = 90
     }
-    expired_object_delete_marker = true
+    expiration {
+      expired_object_delete_marker = true
+    }
   }
 }
 

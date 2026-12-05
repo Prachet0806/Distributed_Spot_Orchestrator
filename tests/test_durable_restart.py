@@ -191,6 +191,8 @@ def test_expired_lease_cannot_renew_and_takeover_advances_generation(resource):
     first = a.generation
     now[0] += 46
     assert not a.heartbeat()
+    assert not b.acquire()  # The takeover guard includes the clock skew allowance.
+    now[0] += 3
     assert b.acquire() and b.generation > first
     a.release()
     b.assert_fresh()

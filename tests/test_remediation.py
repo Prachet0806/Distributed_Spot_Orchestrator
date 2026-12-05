@@ -22,6 +22,7 @@ from orchestrator.migration_planner import MigrationPlan, MigrationPlanner
 from orchestrator.policy_engine import Decision, MigrationRegime, PolicyDecision
 from orchestrator.pool_facts import candidate_from_definition
 from orchestrator.recovery_controller import RecoveryController, decode_plan
+from orchestrator.recovery_feasibility import FeasibilityStatus, RecoveryFeasibility
 from orchestrator.risk_evidence import RiskEvidenceFile
 from orchestrator.worker_bootstrap import control_userdata
 from orchestrator.worker_execution import WorkerExecution
@@ -671,7 +672,10 @@ def test_health_http_status_tracks_readiness():
         server.server_close()
 
 
-def test_production_iteration_uses_canonical_target_and_target_economics():
+@pytest.mark.parametrize(
+    "scenario", ["arbitrage", "queued-interruption", "expired-notice", "rebalance", "aborted"]
+)
+def test_production_iteration_routes_notices_and_records_canonical_plan(scenario):
     from orchestrator.local_runtime import create_context
     from orchestrator.main import run_iteration
     from orchestrator.control_plane_lease import ControlPlaneLease, LeaseStore
@@ -704,8 +708,9 @@ def test_production_iteration_uses_canonical_target_and_target_economics():
         1,
     )
     executor = Mock()
+    outcome = "ABORTED" if scenario == "aborted" else "SUCCESS"
     executor.execute_plan.return_value = SimpleNamespace(
-        current_state=SimpleNamespace(value="SUCCESS"), operations=[]
+        current_state=SimpleNamespace(value=outcome), operations=[]
     )
     lease = ControlPlaneLease(LeaseStore())
     assert lease.acquire()
@@ -729,11 +734,60 @@ def test_production_iteration_uses_canonical_target_and_target_economics():
         readiness_evidence_provider=lambda _: ready_evidence(),
         migrate=True,
     )
-    run_iteration(context)
+    dispatcher = None
+    if scenario in {"queued-interruption", "expired-notice", "rebalance"}:
+        signalled_at = datetime.now(timezone.utc)
+        if scenario == "expired-notice":
+            signalled_at -= timedelta(minutes=3)
+        job = registry.get("j")
+        registry.transition(
+            "j", "RUNNING", expected_version=job["version"], expected_epoch=0,
+            spot_notice={
+                "detected_at": signalled_at.isoformat(), "source": "eventbridge",
+                "instance_id": job["instance_id"], "execution_epoch": 0,
+                "kind": "rebalance" if scenario == "rebalance" else "interruption",
+            },
+        )
+        context.values["feasibility_engine"] = Mock()
+        context.values["feasibility_engine"].evaluate.return_value = RecoveryFeasibility(
+            status=FeasibilityStatus.FEASIBLE, feasibility_confidence=0.95,
+            critical_path_seconds=5, safety_margin_seconds=10,
+            deadline_seconds=90, remaining_budget_seconds=75, steps=[],
+            assumptions=[], confidence=0.95, evaluated_at=signalled_at,
+        )
+        dispatcher = JobDispatcher()
+        dispatcher.submit = Mock(wraps=dispatcher.submit)
+        context.values["dispatcher"] = dispatcher
+    try:
+        assert run_iteration(context)
+    finally:
+        if dispatcher:
+            dispatcher.close()
+            assert not dispatcher.errors
+            assert dispatcher.submit.call_args.kwargs["emergency"] == (
+                scenario == "queued-interruption"
+            )
+    if scenario == "expired-notice":
+        executor.execute_plan.assert_not_called()
+        context.values["event_dispatcher"].dispatch.assert_not_called()
+        return
     executor.execute_plan.assert_called_once()
     plan = executor.execute_plan.call_args.args[0]
     assert plan.target_pool_id == target
     assert plan.source_region == "us-west-2"
+    expected_regime = {
+        "queued-interruption": MigrationRegime.EMERGENCY,
+        "rebalance": MigrationRegime.PROACTIVE,
+    }.get(scenario, MigrationRegime.ARBITRAGE)
+    assert plan.regime == expected_regime
+    assert context.values["plan_store"].get_plan(plan.plan_id)["outcome"] == (
+        "ABORTED" if scenario == "aborted" else "SUCCEEDED"
+    )
+    if scenario == "queued-interruption":
+        event = context.values["event_dispatcher"].dispatch.call_args.args[0]
+        assert plan.absolute_deadline.isoformat() == event.payload["absolute_deadline"]
+    else:
+        context.values["event_dispatcher"].dispatch.assert_not_called()
     record = context.values["history"]._records[0]
     assert record.cost_analysis["expected_savings"] > 0
     assert record.cost_analysis["completion_time_delta"] >= 335

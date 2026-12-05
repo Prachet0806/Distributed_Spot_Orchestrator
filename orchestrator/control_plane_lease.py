@@ -12,15 +12,20 @@ from __future__ import annotations
 
 import threading
 import time
+import logging
 from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
+from botocore.exceptions import ClientError
+
+logger = logging.getLogger(__name__)
 
 LEASE_TABLE = "spot_arbitrage_control_plane_lease"
 PRIMARY_LEASE_ID = "cpr-primary"
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 LEASE_TTL_SECONDS = 45.0
+MAX_CLOCK_OFFSET_SECONDS = 2.0
 
 
 def _now_iso(wall: Callable[[], float]) -> str:
@@ -82,8 +87,8 @@ class LeaseStore:
                     )
                 try:
                     self.dynamodb.Table(self.table_name).put_item(**kwargs)
-                except Exception as exc:
-                    if "ConditionalCheckFailedException" in str(exc):
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                         return False
                     raise
             self._leases[lease_id] = doc
@@ -122,8 +127,8 @@ class LeaseStore:
                             ":now": now,
                         },
                     )
-                except Exception as exc:
-                    if "ConditionalCheckFailedException" in str(exc):
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                         return False
                     raise
             self._leases[lease_id] = {
@@ -154,8 +159,8 @@ class LeaseStore:
                             ":v": cur["version"],
                         },
                     )
-                except Exception as exc:
-                    if "ConditionalCheckFailedException" in str(exc):
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
                         return
                     raise
             self._leases[lease_id] = {
@@ -177,6 +182,8 @@ class ControlPlaneLease:
         heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
         ttl_seconds: float = LEASE_TTL_SECONDS,
         wall_clock: Callable[[], float] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
+        max_clock_offset_seconds: float = MAX_CLOCK_OFFSET_SECONDS,
     ):
         import uuid
 
@@ -186,6 +193,10 @@ class ControlPlaneLease:
         self.heartbeat_interval = heartbeat_interval_seconds
         self.ttl = ttl_seconds
         self._wall = wall_clock or time.time
+        self._monotonic = monotonic_clock or wall_clock or time.monotonic
+        self._clock_offset_limit = max_clock_offset_seconds
+        self._wall_at_start = self._wall()
+        self._monotonic_at_start = self._monotonic()
         self._version = 0
         self._holder = False
         self._last_beat = 0.0
@@ -194,48 +205,71 @@ class ControlPlaneLease:
         self._stop = threading.Event()
         self._thread = None
 
-    def _expiry_iso(self) -> str:
-        return _now_iso(lambda: self._wall() + self.ttl)
+    def _clock_healthy(self) -> bool:
+        drift = (self._wall() - self._wall_at_start) - (
+            self._monotonic() - self._monotonic_at_start
+        )
+        return abs(drift) <= self._clock_offset_limit
 
     def acquire(self) -> bool:
-        ok = self.store.acquire(
-            self.lease_id, self.owner, self._expiry_iso(), now=_now_iso(self._wall)
-        )
-        if ok:
-            doc = self.store.get(self.lease_id) or {}
-            self._version = int(doc.get("version", 1))
-            self.generation = int(doc.get("generation", 1))
-            self._holder = True
-            self._last_beat = self._wall()
-        else:
+        with self._lock:
             self._holder = False
-        return ok
+            if not self._clock_healthy():
+                return False
+            started = self._monotonic()
+            wall = self._wall()
+            ok = self.store.acquire(
+                self.lease_id,
+                self.owner,
+                _now_iso(lambda: wall + self.ttl),
+                now=_now_iso(lambda: wall - 2 * self._clock_offset_limit),
+            )
+            if not ok:
+                return False
+            doc = self.store.get(self.lease_id)
+            if not doc or doc["owner"] != self.owner:
+                return False
+            self._version = int(doc["version"])
+            self.generation = int(doc["generation"])
+            self._last_beat = started
+            self._holder = self._clock_healthy() and self._monotonic() - started < self.ttl
+            return self._holder
 
     def heartbeat(self) -> bool:
         """Renew; False means fenced — the caller must halt actuation."""
-        if not self._holder:
-            return False
-        ok = self.store.renew(
-            self.lease_id,
-            self.owner,
-            self._version,
-            self._expiry_iso(),
-            now=_now_iso(self._wall),
-        )
-        if ok:
-            self._version += 1
-            self._last_beat = self._wall()
-        else:
+        with self._lock:
+            eligible = self.is_holder()
             self._holder = False
-        return ok
+            if not eligible:
+                return False
+            started = self._monotonic()
+            wall = self._wall()
+            if not self.store.renew(
+                self.lease_id,
+                self.owner,
+                self._version,
+                _now_iso(lambda: wall + self.ttl),
+                now=_now_iso(lambda: wall),
+            ):
+                return False
+            self._version += 1
+            self._last_beat = started
+            self._holder = self._clock_healthy() and self._monotonic() - started < self.ttl
+            return self._holder
 
     def heartbeat_due(self) -> bool:
-        return (
-            self._holder and (self._wall() - self._last_beat) >= self.heartbeat_interval
-        )
+        with self._lock:
+            return self._holder and (
+                self._monotonic() - self._last_beat >= self.heartbeat_interval
+            )
 
     def is_holder(self) -> bool:
-        return self._holder and self._wall() - self._last_beat < self.ttl
+        with self._lock:
+            return (
+                self._holder
+                and self._clock_healthy()
+                and self._monotonic() - self._last_beat < self.ttl
+            )
 
     def assert_fresh(self):
         with self._lock:
@@ -263,6 +297,7 @@ class ControlPlaneLease:
                             return
                 except Exception:
                     self._holder = False
+                    logger.exception("Lease renewal failed for %s", self.lease_id)
                     return
 
         self._thread = threading.Thread(
@@ -296,6 +331,7 @@ def check_lease_for_iteration(lease: ControlPlaneLease) -> tuple[bool, str]:
         if lease.heartbeat_due():
             if not lease.heartbeat():
                 return False, "fenced"
+        lease.assert_fresh()
         return True, "continue"
     except Exception as exc:
         return False, f"lease-error: {exc}"

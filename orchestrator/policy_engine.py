@@ -290,7 +290,10 @@ class ProactivePolicy:
         risk_context: dict,
     ) -> PolicyDecision:
         current_risk = risk_context.get("interruption_probability", 0.0)
-        if current_risk < self.config.risk_threshold:
+        if (
+            not risk_context.get("rebalance_recommended")
+            and current_risk < self.config.risk_threshold
+        ):
             return PolicyDecision(
                 decision=Decision.STAY,
                 regime=MigrationRegime.PROACTIVE,

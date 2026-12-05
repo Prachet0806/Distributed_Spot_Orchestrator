@@ -22,7 +22,7 @@ effective time before acting — see `is_stale_event()`.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from orchestrator.deadlines import (
@@ -122,6 +122,7 @@ def ingest_interruption(
     window_seconds: float | None = None,
     producer: str = PRODUCER,
     correlation_id: str | None = None,
+    deduplicate_by_execution: bool = False,
 ) -> SpotInterruptionEvent | None:
     """Build the authoritative SpotInterruptionEvent for a flag notice.
 
@@ -131,11 +132,22 @@ def ingest_interruption(
     MUST reuse `payload["absolute_deadline"]`, never recompute.
     """
     parsed = parse_flag_doc(flag_doc)
-    if parsed is None or not job_id:
+    if parsed is None or not job_id or flag_doc.get("kind") == "rebalance":
+        return None
+    if parsed["instance_id"] and instance_id and parsed["instance_id"] != instance_id:
         return None
     effective_at = parsed["detected_at"]
     instance = parsed["instance_id"] or instance_id
     window = _window_seconds(baseline, window_seconds)
+    if flag_doc.get("source") == "eventbridge":
+        window = min(window, 120.0)
+    if flag_doc.get("action") == "hibernate":
+        window = 0.0
+    if flag_doc.get("effective_at"):
+        end = parse_flag_doc({"detected_at": flag_doc["effective_at"]})
+        if end is None:
+            return None
+        effective_at = min(effective_at, end["detected_at"] - timedelta(seconds=window))
     wan = wan_allowance_seconds(source_region, target_region, home_region, baseline)
     try:
         skew = float(
@@ -149,6 +161,8 @@ def ingest_interruption(
         effective_at, window, source_region, target_region, home_region, baseline
     )
     event_id = stable_event_id(job_id, instance, effective_at)
+    if deduplicate_by_execution and instance:
+        event_id = f"spot-interruption:{job_id}:{instance}:epoch-{execution_epoch}"
     noticed_at = datetime.now(timezone.utc)
     # Fidelity: how long the notice sat before the control plane saw it.
     # Large lag eats the provider window; surfaced for budget math + ops.
@@ -199,6 +213,9 @@ def is_stale_event(
         return True, (
             f"epoch-mismatch: event={event.execution_epoch} registry={current_epoch}"
         )
+    instance = (event.payload or {}).get("instance_id")
+    if instance and job.get("instance_id") and instance != job["instance_id"]:
+        return True, "instance-mismatch"
     raw_deadline = (event.payload or {}).get("absolute_deadline")
     if raw_deadline:
         try:
@@ -241,10 +258,7 @@ def read_spot_flag(
             result = ssh.run_command(f"cat {shlex.quote(flag_path)}", check=False)
             stdout = (getattr(result, "stdout", "") or "").strip()
         finally:
-            try:
-                ssh.close()
-            except Exception:
-                pass
+            ssh.close()
         if not stdout:
             return None
         try:
@@ -252,11 +266,7 @@ def read_spot_flag(
         except ValueError:
             return None
     except Exception as exc:
-        if log is not None:
-            try:
-                log.warning("Spot flag read failed for %s: %s", host, exc)
-            except Exception:
-                pass
+        (log or logger).warning("Spot flag read failed for %s: %s", host, exc)
         return None
 
 

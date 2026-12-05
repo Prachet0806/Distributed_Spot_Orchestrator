@@ -46,6 +46,7 @@ def main():
             "tests",
             "config",
             "common_constants.py",
+            "common_time.py",
             "control_entry.py",
             "requirements-dev-linux.lock",
             "requirements.txt",

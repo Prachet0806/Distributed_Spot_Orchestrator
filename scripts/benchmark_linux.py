@@ -14,6 +14,10 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--pairs", type=int, default=3)
     parser.add_argument("--ticks", type=int, default=3000)
+    parser.add_argument(
+        "--hardened-cli", action="store_true",
+        help="Use the hardened worker profile and the CLI lab service backend",
+    )
     args = parser.parse_args()
     if args.pairs < 1 or args.ticks < 200:
         parser.error("positive pairs and at least 200 ticks required")
@@ -24,6 +28,8 @@ def main():
         "profile": "CPU-light deterministic fixture, 20ms sleep/tick, 10 accumulator operations/tick",
         "pairs": [],
         "passed": False,
+        "hardened_cli": args.hardened_cli,
+        "ticks": args.ticks,
     }
     try:
         for index in range(args.pairs):
@@ -45,6 +51,7 @@ def main():
                             "--output",
                             str(directory),
                             *(["--baseline"] if kind == "baseline" else []),
+                            *(["--hardened", "--cli"] if args.hardened_cli else []),
                         ],
                         stdout=log,
                         stderr=subprocess.STDOUT,

@@ -2,6 +2,9 @@
 import logging
 import os
 import subprocess
+import sys
+import tempfile
+from threading import Lock
 
 logging.basicConfig(level=logging.INFO)
 
@@ -88,6 +91,16 @@ class SSHClient:
         self.strict = strict
 
         self.connected = False
+        self._mux_directory = None
+        self._mux_lock = Lock()
+
+    def _control_path(self):
+        if not self.strict or sys.platform != "linux":
+            return None
+        with self._mux_lock:
+            if self._mux_directory is None:
+                self._mux_directory = tempfile.TemporaryDirectory(prefix="spot-ssh-", dir="/tmp")
+            return os.path.join(self._mux_directory.name, "control")
 
     def connect(self):
         """
@@ -177,6 +190,12 @@ class SSHClient:
             )
 
         # Add SSH key (required)
+        control_path = self._control_path()
+        if control_path:
+            ssh_options.extend([
+                "-o", "ControlMaster=auto", "-o", "ControlPersist=15",
+                "-o", f"ControlPath={control_path}",
+            ])
         ssh_options.extend(["-i", self.key_path])
 
         # Add port
@@ -225,10 +244,22 @@ class SSHClient:
             )
 
     def close(self):
-        """
-        Close SSH connection (no-op for subprocess-based implementation).
-        Connection is closed automatically after each command.
-        """
+        """Close the pinned Linux control connection, if it was opened."""
+        with self._mux_lock:
+            if self._mux_directory is not None:
+                path = os.path.join(self._mux_directory.name, "control")
+                try:
+                    if os.path.exists(path):
+                        subprocess.run(
+                            ["ssh", "-S", path, "-O", "exit", "-p", str(self.port),
+                             f"{self.user}@{self.host}"],
+                            capture_output=True, timeout=2, check=False,
+                        )
+                except (OSError, subprocess.TimeoutExpired):
+                    logging.debug("Could not close SSH control connection for %s", self.host)
+                finally:
+                    self._mux_directory.cleanup()
+                    self._mux_directory = None
         if self.connected:
             logging.debug(f"SSH connection closed to {self.user}@{self.host}")
             self.connected = False
