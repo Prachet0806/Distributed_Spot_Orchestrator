@@ -1,0 +1,162 @@
+# Operating the restricted CPU batch pilot
+
+This documents the implemented operator path. Production readiness still
+requires the native Linux and final AWS gates in
+[mvp-and-product-roadmap.md](mvp-and-product-roadmap.md).
+
+## Runtime and pool setup
+
+Install the root-owned control tree with its reviewed script allowlist using
+`scripts/install_worker_control.py`. Every source and target image must have
+the same approved script hashes, matching control artifact digest and qualified
+Python/kernel/CRIU versions. Rebuild the control manifest after code changes.
+The control digest is not a substitute for pinning Python, kernel and CRIU.
+
+`spotctl runtime publish` writes `config/pools.json`. Supply the runtime digest,
+exact `--python`, `--kernel`, `--criu`, region-specific `--ami REGION=AMI`,
+`--subnet REGION=SUBNET` and `--readiness-instance REGION=INSTANCE`, plus the
+security group, IAM profile, instance type, root `--storage-gb`, and one or more
+`--allow-script PATH` values. Use `--help` for the complete syntax. The canary is
+an explicitly managed, already-running worker matching that pool; readiness
+does not create or retire canaries. Include their cost and cleanup in the pilot.
+
+The canary's root control command runs CRIU preflight and an encrypted S3
+write/read/delete-version probe. The controller verifies AMI/type/profile/subnet,
+uses EC2 placement scores and launch dry run, and refreshes evidence in the
+background. Evidence older than 60 seconds is ineligible. Missing, retired,
+changed-runtime or unqualified pools cannot pass the execution gate. A placement
+score does not guarantee that a subsequent Spot request will succeed.
+
+On controller startup, pool definitions in the file are published using an
+increasing registry version if changed. Existing running jobs keep their pinned
+runtime; changing a pool does not silently repin those jobs. The configured
+`dynamodb_region` is the lease home region for every worker, including workers
+in another region. Configure both SSH private key and known-hosts paths; the
+interruption monitor uses that transport too.
+
+`storage_gb` is provisioned root-volume capacity. The qualified workload profile
+separately enforces **1 GiB and 8,192 inodes** for UID 62000, a 64 MiB per-file
+limit, and reserved control/receipt space. Increasing root volume size does not
+increase the workload quota. Bake ext4 user quota support and its matching kernel
+module into the image; launch and restore fail closed without it. Other resource
+budgets require a new qualified profile. See [CP1–CP3 evidence](cp1-cp3-local-acceptance.md).
+
+## Risk evidence
+
+Set `RISK_EVIDENCE_FILE` to an operator-controlled JSON file, defaulting to
+`config/risk-evidence.json`. Publish it atomically. Each entry is canonical pool
+identity plus an independently justified **one-hour interruption probability**:
+
+```json
+{
+  "schema": "risk-evidence/v1",
+  "pools": {
+    "pool-us-east-1-c6i.large": {
+      "observed_at": "2026-11-20T00:00:00+00:00",
+      "interruption_probability": 0.05,
+      "horizon_seconds": 3600,
+      "source": "replace-with-your-qualified-model-and-evidence-reference"
+    }
+  }
+}
+```
+
+This is a schema example, **not current or calibrated evidence**. Entries expire
+after 300 seconds, reject future timestamps beyond clock tolerance and reject
+invalid probabilities/horizons. Do not refresh timestamps on unchanged stale
+observations to bypass expiry. Price volatility is not converted into a risk
+estimate. Missing evidence blocks economic migration; a confirmed interruption
+still enters emergency handling. M3 must qualify the actual producer, horizon
+and calibration before savings decisions are relied on.
+
+## Job lifecycle
+
+The controller must be able to read the submitted script path. Admission pins
+its bytes, and the chosen image must already allow its digest. A submitted
+script is executed as a Python entrypoint; a module that only defines functions
+will finish immediately unless it calls its workload. Follow
+[the telemetry contract](telemetry-contract.md) for progress: publish a finite
+fraction between 0 and 1 with fresh `observed_at`, `job_id` and execution epoch.
+The supplied fixture and Monte Carlo functions emit normalized progress when
+called with a progress path. Missing progress stays unknown; it is not invented.
+
+```text
+python scripts/spotctl.py run --name pilot-job --script ./reviewed_job.py --cpu 2 --memory 4GiB --storage-gb 10 --regions us-east-1,us-west-2
+python scripts/spotctl.py status --name JOB_ID
+python scripts/spotctl.py results --name JOB_ID
+python scripts/spotctl.py results --name JOB_ID --output ./pilot-output.log
+python scripts/spotctl.py cancel --name JOB_ID
+```
+
+Use the returned **job ID** in subsequent commands. `--name` on lookup commands
+currently means registry job ID. For reproducible identifiers, pass `--job-id`
+on submission. Optional runtime constraints are `--runtime-digest`,
+`--python-version`, `--kernel-version` and `--criu-version`; otherwise admission
+pins the selected pool's runtime before launching the script.
+
+Completion is accepted only for the current job, instance, epoch, PID and
+process-start identity. The controller uploads stdout with SSE-KMS and a SHA-256
+digest before marking the job terminal and retiring its worker. A failed upload
+keeps the worker available for retry. A failed retirement leaves durable pending
+cleanup and degrades health. Download verifies the digest before replacing the
+requested output file. Result artifacts currently include the terminal receipt
+and stdout/stderr log, not arbitrary files generated by the workload.
+
+Cancellation is a durable request. Only the lease-holding controller terminates
+the owned worker. The registry represents cancellation as `FAILED` with
+`terminal_reason=CANCELLED`. An active migration must first reach a safe boundary;
+cancellation does not undo an already-started fence. Cancellation does not promise
+a completion result artifact.
+
+## Quarantine and operator recovery
+
+Inspect job state, the plan and its operation receipts before selecting an
+action. Commands request recovery; the controller still verifies the evidence:
+
+```text
+python scripts/spotctl.py recover --name JOB_ID --plan PLAN_ID --action resume-source
+python scripts/spotctl.py recover --name JOB_ID --plan PLAN_ID --action finalize-target
+python scripts/spotctl.py recover --name JOB_ID --plan PLAN_ID --action fail
+```
+
+`resume-source` is pre-fence only. It verifies the original process identity,
+cleans up the target, and refuses any recorded fence issue or epoch change.
+`finalize-target` requires confirmed fencing and the next execution epoch,
+re-verifies fencing and target correctness, activates the target, changes
+ownership and retires the source. `fail` terminates the known owned resources
+and closes the job. For a quarantined job with no active plan, only `fail` may
+omit `--plan`; unresolved provisioning or unknown ownership still requires
+investigation. Never edit epochs or mark receipts successful to bypass these
+checks. Recovery cannot resurrect work for which no valid execution/checkpoint
+exists.
+
+Recovery requests and execution context persist across controller restarts.
+Maintenance repairs cleanup/bookkeeping after a recovery ownership commit.
+The original plan and any original terminal outcome remain immutable; a later
+operator resolution is recorded separately. Automatic arbitrary-phase replay
+is deliberately not claimed by this workflow.
+
+## Health, cleanup and limits
+
+`/live` is process liveness. `/health` and `/ready` return 503 until the controller
+has a recent successful iteration and valid lease, and while job processing,
+recovery or cleanup requires attention. Run with `--multi-job` to process all
+operational states; an explicit `--states` filter can exclude recovery/terminal
+cleanup, so use it only for diagnosis.
+
+Normal jobs use a bounded execution pool with separate emergency slots.
+Reconciliation/retention run in a separate background worker. Same-job execution
+is serialized, and emergency preemption is permitted only before fencing.
+These are scheduling mechanisms; M3/M5 establish supported scale and latency.
+
+Retention keeps the newest three durable checkpoints per lineage and only
+retires older unlocked artifacts after the 24-hour age plus 6-hour grace period.
+Active/uncertain recovery protects its lineage. Versioned S3 deletion removes
+all versions and delete markers for exact checkpoint keys; it does not delete
+unrelated similarly named objects. Only component-owned local checkpoint spool
+directories are removed. Results, audit/history retention and operational cost
+limits require an explicit pilot policy; checkpoint GC does not delete results.
+
+Phase duration defaults are estimates. Qualify and publish measured timing
+overrides before making performance or savings promises. Neither this CLI nor
+local test output establishes successful native CRIU restore or live AWS savings.

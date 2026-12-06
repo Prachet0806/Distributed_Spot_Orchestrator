@@ -13,7 +13,6 @@ ENV/
 *.egg-info/
 dist/
 build/
-
 # IDE
 .vscode/
 .idea/
@@ -29,13 +28,12 @@ orchestrator.log
 .terraform/
 *.tfstate
 *.tfstate.*
-.terraform.lock.hcl
 terraform.tfvars
 *.tfvars.backup
 
 # AWS
-.aws/
-aws/
+./.aws/
+/.aws/
 awscliv2.zip
 
 # OS
@@ -43,8 +41,11 @@ awscliv2.zip
 Thumbs.db
 
 # Project specific
-storage/job_registry.json
 *.tar.gz
 /tmp/
 ami-stage/
 
+
+.venv-linux/
+.local-lab/
+lab-results/

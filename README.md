@@ -1,171 +1,92 @@
-# Spot Market Arbitrage Cluster
+# Spot Orchestrator
 
-![Python](https://img.shields.io/badge/python-3.10%2B-blue?logo=python\&logoColor=white)
-![Terraform](https://img.shields.io/badge/terraform-1.5%2B-purple?logo=terraform\&logoColor=white)
-![AWS](https://img.shields.io/badge/AWS-EC2%20Spot%20|%20S3%20|%20DynamoDB-orange?logo=amazon-aws\&logoColor=white)
-![License](https://img.shields.io/badge/license-MIT-green)
+*Distributed_Spot_Orchestrator · V2*
 
-**Cost-optimize long-running batch workloads by live-migrating running processes between AWS regions.**
+A control plane for placing and migrating checkpointable batch jobs across spot capacity that **treats missing evidence as unhealthy**. It does not migrate, retry, or terminate on a guess.
 
-The **Spot Market Arbitrage Cluster** is a distributed control system that decouples compute jobs from physical availability zones. By leveraging **CRIU (Checkpoint/Restore In Userspace)**, it treats running processes as portable data objects, automatically freezing and moving them to whichever AWS region offers the lowest spot price.
-
----
-
-## Architecture
-
-The system operates as a "Financial Hypervisor," consisting of three core components:
-
-```
-┌───────────────────────────────────────────────────────────┐
-│                      Orchestrator                         │
-│   watcher → decision_engine → migrator → registry         │
-└───────────────┬───────────────────────────────────────────┘
-                │
-                │  SSH + CRIU + S3
-                ▼
-┌───────────────────────────────────────────────────────────┐
-│                   Worker Instances (Spot)                 │
-│   job_runner + checkpoint files + s3_manager              │
-└───────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+  O[Observe capacity and job] --> E[Estimate cost and risk]
+  E --> P[Policy and recovery priority]
+  P --> L[Lease-holding controller]
+  L --> F[Fence old epoch and verify termination]
+  F --> M[Transfer checkpoint and validate]
+  M --> O
+  U[Unknown outcome] --> Q[Query or quarantine]
+  L --> U
 ```
 
-* **Orchestrator:** Python control loop that polls AWS Spot Price APIs and orchestrates migrations via SSH.
-* **Worker:** Ephemeral Spot Instances locked to compatible CPU architectures to ensure CRIU portability.
-* **State Store:** Centralized registry (DynamoDB/JSON) tracking the lifecycle of every job.
-* **Key stores and services:** S3 (checkpoints), DynamoDB/JSON (registry), EC2 Spot (compute).
+**What's different**
 
----
+- **One writer, fenced.** One lease-holding controller owns mutations. Migration advances only after the old epoch is invalidated and the source is verified terminated. *Tradeoff: a slower single writer favors safety over availability.*
+- **Unknown outcomes are never retried blindly.** The controller queries or quarantines them. *Tradeoff: some jobs wait for an operator.*
+- **Cost logic cannot override recovery.** Observation, estimation, economics, policy, execution, and validation are separate; deadline-driven recovery outranks arbitrage.
 
-## Key Features
+**Evidence:** CP1–CP3 passed locally, including 10/10 native Ubuntu guest CRIU migrations for one pinned workload/runtime pair. A CP4 rerun met the 20% overhead target for one fixture, but representative workload, ten-job real-effect load, risk calibration and endurance checks remain. CP5 must disposition the partial S16 pre-emption path. See the [checkpoint evidence](docs/mvp-completion-checkpoints.md). Local validation uses pytest, a service lab, and `terraform validate`.
 
-* **Live Process Migration:** Pause a job in Virginia and resume it in Oregon without losing memory state.
-* **Price Intelligence:** Real-time polling with volatility tracking to avoid jittery migrations.
-* **Crash-Safe State Machine:** Transactional flow (`CHECKPOINT → UPLOAD → PROVISION → RESTORE`).
-* **Infrastructure as Code:** Terraform provisioning with least-privilege IAM roles.
+**Not claimed:** Exactly-once execution, billed savings, live AWS behavior, or production readiness. CP4 remains open pending representative load, risk calibration and a 24-hour soak; CP5 release freeze and CP6 live AWS acceptance are also open.
 
----
+## Status
 
-## Getting Started
+CP1–CP3 passed locally, including 10/10 native Ubuntu guest migrations for one
+pinned workload/runtime pair. A CP4 rerun met the overhead target for that
+fixture, but representative workload/load, risk calibration and endurance checks,
+CP5 release freeze
+(including S16 disposition) and CP6 live AWS acceptance remain. AWS is the
+final MVP gate. Local evidence does
+not prove deployed IAM/KMS/EC2/S3 behavior, billed savings or production
+readiness. See the [current acceptance report](docs/cp1-cp3-local-acceptance.md),
+[completion checkpoints](docs/mvp-completion-checkpoints.md),
+[MVP roadmap](docs/mvp-and-product-roadmap.md) and
+[remediation ledger](docs/p1-p2-remediation.md).
 
-### Prerequisites
+## Start here
 
-* **Python 3.10+**
-* **Terraform 1.5+**
-* **AWS CLI** (configured)
-* **SSH Key Pair** (uploaded to all target regions)
+- [Documentation index](docs/README.md)
+- [Product requirements](docs/product-requirements.md)
+- [System architecture](docs/architecture.md)
+- [Component design set](docs/component-design/README.md)
+- [Operator setup and job lifecycle](docs/operating-the-pilot.md)
+- [MVP scope and acceptance roadmap](docs/mvp-and-product-roadmap.md)
+- [P1/P2 remediation and verification](docs/p1-p2-remediation.md)
+- [AWS Terraform instructions](infra/aws/README.md)
 
-### Pre‑Checks
+## Design constraints
 
-* Create DynamoDB table `spot_arbitrage_registry` (PK: `job_id`).
-* Bake a worker AMI with:
+Observation, estimation, economics, policy, execution and validation have
+separate responsibilities. Emergency recovery has deadline-driven precedence
+over normal arbitrage. Missing or stale evidence is never treated as healthy;
+unknown command outcomes are queried or quarantined, not blindly retried.
+Irreversible actions require durable audit evidence, confirmed fencing requires
+epoch invalidation and verified source termination, and one lease-holding
+controller owns mutations.
 
-  * Ubuntu 22.04
-  * CRIU installed (`sudo criu check` passes)
-  * Python + project code under `/opt/job_workspace`
-  * (Optional) Preinstalled deps: `pip install -r requirements.txt`
-  * Copy the AMI to every target region
-* Create a worker IAM role with scoped S3 access to the checkpoint bucket.
-* Create identical worker security groups in every region (SSH from your IP).
+V2 is the only executable engine. Retired commands and unsupported record shapes
+are rejected; no record conversion is provided, and existing AWS data is not
+deleted by this code.
+See [normative protocols](docs/protocol-specification.md), the
+[contract matrix](docs/contract-matrix.md), and [accepted decisions](docs/adr/README.md).
 
-### Step 1. Configure AWS credentials on Orchestrator machine
+## Local validation
 
 ```bash
-aws configure
-aws sts get-caller-identity
+pip install -r requirements-dev.txt
+python -m pytest -q
+python scripts/run_local_lab.py --mode services --output lab-results
+terraform -chdir=infra/aws validate
 ```
 
----
+The service lab uses local AWS-service emulation. Native Linux qualification
+requires Linux root, CRIU and SSH; see the
+[current acceptance and reproduction procedure](docs/cp1-cp3-local-acceptance.md).
+The [runtime qualification record](docs/local-runtime-qualification.md) is the
+historical WSL investigation.
+Do not run `terraform apply` or enable migrations until the staged gates in the
+[roadmap](docs/mvp-and-product-roadmap.md) are satisfied.
 
-## Step 2. Infrastructure (Terraform)
+## Repository map
 
-Provision a source worker and the checkpoint bucket:
-
-```bash
-cd infra/aws
-terraform init
-terraform apply
-```
-
-Outputs include the checkpoint bucket name and the worker public IP.
-
----
-
-## Step 3. Bake a Wide Worker AMI (Recommended)
-
-1. Launch an Ubuntu 22.04 instance.
-2. Install dependencies:
-
-   ```bash
-   sudo apt update && sudo apt install -y criu python3-pip awscli
-   sudo criu check
-   ```
-3. Copy project code to `/opt/job_workspace` and install deps:
-
-   ```bash
-   sudo mkdir -p /opt/job_workspace && sudo chown -R ubuntu:ubuntu /opt/job_workspace
-   scp -r checkpoint worker storage config requirements.txt ubuntu@<ip>:/opt/job_workspace/
-   python3 -m pip install -r /opt/job_workspace/requirements.txt
-   ```
-4. Create an AMI from the instance and copy it to all regions.
-
----
-
-## Step 4. Register a Job
-
-Start the sample job on a source worker:
-
-```bash
-cd /opt/job_workspace
-python worker/job_runner.py &
-echo $!  # PID
-```
-
-Register it:
-
-```bash
-python scripts/registry_cli.py --backend dynamo --table spot_arbitrage_registry --region us-east-1 \
-  create --job-id job-1 --state RUNNING --region us-east-1 --public-ip <source_ip> --pid <pid> --workload-type batch
-```
-
----
-
-## Step 5. Run the Orchestrator
-
-```bash
-export CHECKPOINT_BUCKET=<your_bucket>
-python -m orchestrator.main --multi-job --regions us-east-1,ap-south-1 --instance-type t3.micro --migrate
-```
-
-Watch logs for migration decisions and progress.
-
----
-
-## Verification
-
-* Check DynamoDB for updated `region` and `public_ip`.
-* SSH into the target worker and verify the process is running:
-
-  ```bash
-  ps aux | grep python
-  ```
-
----
-
-## Troubleshooting
-
-| Symptom         | Fix                                  |
-| --------------- | ------------------------------------ |
-| CRIU fails      | Verify kernel + `sudo criu check`    |
-| SSH timeout     | Fix security group ingress           |
-| S3 AccessDenied | Verify IAM role policy + bucket name |
-| Migration loops | Increase cooldown or thresholds      |
-
----
-
-## Roadmap
-
-* Phase 1: Foundation — complete (migration, DynamoDB, auto-provision)
-* Phase 2: Reliability — retries, metrics, circuit breakers
-* Phase 3: Scale — HA orchestrator, leader election, SQS queue
-* Phase 4: Product — job submission API, dashboards, predictive pricing
-
+`orchestrator/` contains control-plane decisions and execution; `worker/`
+contains job and worker-control code; `storage/` contains persistence;
+`infra/aws/` contains Terraform; `scripts/` contains operator and qualification
+tools; `tests/` contains regression coverage.

@@ -1,0 +1,13 @@
+version: "v3"
+
+hard_constraints:
+  reject_unknown: true
+  require_ready: true
+
+ranking:
+  compatibility: 0.30
+  readiness: 0.25
+  capacity: 0.20
+  locality: 0.10
+  reliability: 0.10
+  operational_cost: 0.05
