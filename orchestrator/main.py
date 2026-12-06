@@ -2369,10 +2369,11 @@ def main():
             "Bootstrap halted (%s); refusing to actuate", _boot_report["halt_reason"]
         )
         raise SystemExit(1)
+    spot_notice_queues = None
     if args.migrate:
         from boto3 import Session
 
-        context.values["spot_notice_queues"] = SpotNoticeQueues.from_environment(Session())
+        spot_notice_queues = SpotNoticeQueues.from_environment(Session(), event_ledger)
         _cpr_lease.start()
     for _ab in _boot_report["abandoned"]:
         log.warning(
@@ -2602,10 +2603,7 @@ def main():
         }
     )
     if args.migrate:
-        from boto3 import Session
-
-        context.values["spot_notice_queues"] = SpotNoticeQueues.from_environment(Session())
-        _cpr_lease.start()
+        context.values["spot_notice_queues"] = spot_notice_queues
         live_readiness.start()
     try:
         while True:

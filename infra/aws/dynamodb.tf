@@ -2,6 +2,11 @@
 # Job Registry is authoritative for lifecycle/epoch/version/active-migration.
 
 resource "aws_dynamodb_table" "job_registry" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
   name         = var.dynamodb_table_name
   billing_mode = "PAY_PER_REQUEST"
 
@@ -34,6 +39,15 @@ resource "aws_dynamodb_table" "job_registry" {
 }
 
 resource "aws_dynamodb_table" "candidate_pools" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
   name         = "spot_arbitrage_candidate_pools"
   billing_mode = "PAY_PER_REQUEST"
 
@@ -51,6 +65,15 @@ resource "aws_dynamodb_table" "candidate_pools" {
 }
 
 resource "aws_dynamodb_table" "plans" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
   name         = "spot_arbitrage_plans"
   billing_mode = "PAY_PER_REQUEST"
 
@@ -68,6 +91,15 @@ resource "aws_dynamodb_table" "plans" {
 }
 
 resource "aws_dynamodb_table" "event_ledger" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
   name         = "spot_arbitrage_event_ledger"
   billing_mode = "PAY_PER_REQUEST"
 
@@ -97,6 +129,15 @@ resource "aws_dynamodb_table" "event_ledger" {
 }
 
 resource "aws_dynamodb_table" "checkpoints" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
   name         = "spot_arbitrage_checkpoints"
   billing_mode = "PAY_PER_REQUEST"
 
@@ -125,6 +166,15 @@ resource "aws_dynamodb_table" "checkpoints" {
 }
 
 resource "aws_dynamodb_table" "audit" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
   name         = "spot_arbitrage_audit"
   billing_mode = "PAY_PER_REQUEST"
 
@@ -156,6 +206,15 @@ resource "aws_dynamodb_table" "audit" {
 # Single writer (min=max=1 + lease, ADR-020); loss of the lease halts
 # actuation instead of risking split-brain coordination.
 resource "aws_dynamodb_table" "control_plane_lease" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
   name         = "spot_arbitrage_control_plane_lease"
   billing_mode = "PAY_PER_REQUEST"
 
@@ -173,6 +232,15 @@ resource "aws_dynamodb_table" "control_plane_lease" {
 }
 
 resource "aws_dynamodb_table" "migration_history" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
   name         = "spot_arbitrage_migration_history"
   billing_mode = "PAY_PER_REQUEST"
 
@@ -201,6 +269,11 @@ resource "aws_dynamodb_table" "migration_history" {
 }
 
 resource "aws_dynamodb_table" "operations" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
   name         = "spot_arbitrage_operations"
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "operation_key"
@@ -232,6 +305,15 @@ resource "aws_dynamodb_table" "operations" {
 }
 
 resource "aws_dynamodb_table" "pool_reservations" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
   name         = "spot_arbitrage_pool_reservations"
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "pool_id"
@@ -248,6 +330,15 @@ resource "aws_dynamodb_table" "pool_reservations" {
 }
 
 resource "aws_dynamodb_table" "config" {
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = aws_kms_key.control_plane_key.arn
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
   name         = "spot_arbitrage_config"
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "config_id"

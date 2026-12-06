@@ -7,6 +7,8 @@ resource "random_id" "bucket_suffix" {
 }
 
 resource "aws_s3_bucket" "checkpoints" {
+  #checkov:skip=CKV_AWS_144:ADR-020 accepts home-region loss and recovery uses home-region control-plane state.
+  #checkov:skip=CKV2_AWS_62:Manifest verification and lifecycle checks are driven by the orchestrator and no subscriber consumes S3 notifications.
   bucket = "spot-arbitrage-checkpoints-${random_id.bucket_suffix.hex}"
 }
 

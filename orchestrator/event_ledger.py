@@ -1,10 +1,11 @@
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from botocore.exceptions import ClientError
 from enum import Enum
 
 logger = logging.getLogger(__name__)
+EVENT_RETENTION = timedelta(days=14)
 
 
 class ProcessingStatus(str, Enum):
@@ -32,16 +33,17 @@ class EventLedger:
         self._local_cache: dict[str, dict[str, EventLedgerEntry]] = {}
 
     def record(self, event_id: str, consumer_id: str) -> bool:
-        key = (event_id, consumer_id)
         if self.dynamodb:
             table = self.dynamodb.Table(self.table_name)
+            now = datetime.now(timezone.utc)
             try:
                 table.put_item(
                     Item={
                         "event_id": event_id,
                         "consumer_id": consumer_id,
                         "status": "PENDING",
-                        "received_at": datetime.now(timezone.utc).isoformat(),
+                        "received_at": now.isoformat(),
+                        "expires_at": int((now + EVENT_RETENTION).timestamp()),
                         "attempt_count": 0,
                     },
                     ConditionExpression="attribute_not_exists(event_id) AND attribute_not_exists(consumer_id)",
@@ -114,7 +116,8 @@ class EventLedger:
         if self.dynamodb:
             table = self.dynamodb.Table(self.table_name)
             resp = table.get_item(
-                Key={"event_id": event_id, "consumer_id": consumer_id}
+                Key={"event_id": event_id, "consumer_id": consumer_id},
+                ConsistentRead=True,
             )
             item = resp.get("Item")
             if item:
@@ -135,7 +138,8 @@ class EventLedger:
         try:
             if self.dynamodb is not None:
                 resp = self.dynamodb.Table(self.table_name).get_item(
-                    Key={"event_id": event_id, "consumer_id": consumer_id}
+                    Key={"event_id": event_id, "consumer_id": consumer_id},
+                    ConsistentRead=True,
                 )
                 return (resp.get("Item") or {}).get("status") == "FAILED"
             entry = self._local_cache.get(event_id, {}).get(consumer_id)

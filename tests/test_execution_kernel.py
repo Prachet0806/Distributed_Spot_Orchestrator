@@ -21,7 +21,7 @@ from orchestrator.models_v2 import PlanStepType
 from orchestrator.policy_engine import Decision, MigrationRegime, PolicyDecision
 from orchestrator.provisioner import EmulatedProvisioner
 from orchestrator.recovery_feasibility import (
-    FeasibilityStatus, PlanStepDuration, RecoveryFeasibility,
+    FeasibilityStatus, PlanStepDuration, RecoveryFeasibility, build_emergency_plan_steps,
 )
 from orchestrator.transfer_manager import TransferManager
 from orchestrator.workload_estimator import WorkloadEstimate
@@ -265,6 +265,60 @@ def test_emergency_plan_carries_admitted_phase_estimates_at_default_margin():
     assert plan.safety_margin_seconds == 30
 
 
+def test_production_emergency_estimates_keep_cold_worker_defaults():
+    steps = build_emergency_plan_steps(
+        _est(), measured_overrides={"fencing": 1, "activating": 1}
+    )
+    durations = {step.name: step.estimated_seconds for step in steps}
+    assert durations["provisioning"] == 120
+    assert durations["fencing"] == 30
+    assert durations["activating"] == 10
+
+
+def test_lab_emergency_timing_requires_five_matching_runs(tmp_path):
+    from scripts.linux_lab import LAB_PHASE_FLOORS, LAB_TIMING_PROFILE, measured_phase_durations
+
+    profile = {
+        "timing_profile": LAB_TIMING_PROFILE,
+        "evidence_level": "real-criu-native",
+        "aws": "NOT_RUN",
+        "kernel": "kernel",
+        "criu_sha256": "criu",
+        "python": "python",
+        "libc": "libc",
+        "worker_isolation": "namespaces",
+        "control_digest": "control",
+        "workload_sha256": "workload",
+        "hardened": True,
+        "timing_backend_id": "floci-image",
+        "timing_controller_sha256": "controller",
+        "guest_resources": {"cpus": 2, "memory_mib": 4096},
+    }
+    for number, activation in enumerate([2, 2, 2, 2, 12], start=1):
+        path = tmp_path / f"pair-{number}-migration"
+        path.mkdir()
+        timings = dict.fromkeys(LAB_PHASE_FLOORS, 0.25)
+        timings["activating"] = activation
+        (path / "linux-evidence.json").write_text(json.dumps({
+            **profile, "timing_run_id": str(number), "outcome": "SUCCESS",
+            "final_output_equivalent": True, "phase_seconds": timings,
+        }))
+        if number < 5:
+            with pytest.raises(ValueError, match="five successful matching"):
+                measured_phase_durations(tmp_path, profile)
+
+    estimates, count = measured_phase_durations(tmp_path, profile)
+    assert count == 5
+    assert estimates["activating"] == 10
+    assert estimates["fencing"] == 5
+    for mismatch in (
+        {"timing_backend_id": "another-image"}, {"aws": "LIVE"},
+        {"guest_resources": {"cpus": 1, "memory_mib": 4096}},
+    ):
+        with pytest.raises(ValueError, match="five successful matching"):
+            measured_phase_durations(tmp_path, {**profile, **mismatch})
+
+
 # -- coordinator happy paths --
 def test_arbitrage_happy_path(tmp_path):
     reg = _registry(tmp_path)
@@ -284,7 +338,7 @@ def test_arbitrage_happy_path(tmp_path):
     assert out.checkpoint_id == "chk-job-1"
 
 
-def test_emergency_provisions_exactly_once(tmp_path):
+def test_emergency_provisions_exactly_once(tmp_path, caplog):
     reg = _registry(tmp_path)
     prov = EmulatedProvisioner()
     calls_provision = []
@@ -300,9 +354,69 @@ def test_emergency_provisions_exactly_once(tmp_path):
         regime=MigrationRegime.EMERGENCY,
         absolute_deadline=datetime.utcnow() + timedelta(seconds=600),
     )
-    out = coord.execute_plan(plan)
+    with caplog.at_level("INFO", logger="orchestrator.migration_coordinator"):
+        out = coord.execute_plan(plan)
     assert out.current_state == MigrationState.SUCCESS
     assert len(calls_provision) == 1  # no double-provision regression
+    assert out.deadline_budget_admitted
+    assert set(out.phase_seconds) == {
+        "prechecking", "checkpointing", "persisting", "provisioning", "transferring",
+        "restoring", "fencing", "validating", "activating", "finalizing",
+    }
+    assert "phase=fencing predicted_seconds=30.0 actual_seconds=" in caplog.text
+    assert "emergency_deadline_admitted migration_id=" in caplog.text
+    assert "admitted=1 budget_overrun=0" in caplog.text
+    assert "admitted_budget_overrun=0" in caplog.text
+
+
+@pytest.mark.parametrize("after_fencing", [False, True])
+def test_emergency_overrun_respects_the_fencing_boundary(
+    tmp_path, caplog, monkeypatch, after_fencing,
+):
+    from common_time import utc_now
+
+    now = utc_now()
+    deadline = now + timedelta(seconds=600)
+    clock = [now]
+    monkeypatch.setattr("orchestrator.migration_coordinator.utc_now", lambda: clock[0])
+    coord, calls = _coordinator(_registry(tmp_path))
+    plan = _plan(regime=MigrationRegime.EMERGENCY, absolute_deadline=deadline)
+
+    def advance_deadline(old, new):
+        boundary = MigrationState.VALIDATING if after_fencing else MigrationState.RESTORING
+        if new == boundary:
+            clock[0] = deadline + timedelta(seconds=1)
+
+    with caplog.at_level("INFO", logger="orchestrator.migration_coordinator"):
+        outcome = coord.execute_plan(plan, advance_deadline)
+    if after_fencing:
+        assert outcome.current_state == MigrationState.SUCCESS
+        assert calls == ["invalidate", "terminate", "verify"]
+    else:
+        assert outcome.replan_requested == "deadline-drift"
+        assert calls == []
+    assert "admitted=1 budget_overrun=1" in caplog.text
+    assert "admitted_budget_overrun=1" in caplog.text
+    assert f"admitted_deadline_missed=1 fencing_confirmed={int(after_fencing)}" in caplog.text
+
+
+def test_emergency_budget_rejection_is_not_counted_as_admitted_overrun(tmp_path, caplog):
+    from common_time import utc_now
+
+    coord, calls = _coordinator(_registry(tmp_path))
+    plan = _plan(
+        regime=MigrationRegime.EMERGENCY,
+        absolute_deadline=utc_now() + timedelta(seconds=1),
+    )
+
+    with caplog.at_level("INFO", logger="orchestrator.migration_coordinator"):
+        outcome = coord.execute_plan(plan)
+    assert not calls
+    assert not outcome.fencing_confirmed
+    assert outcome.replan_requested == "deadline-drift"
+    assert "emergency_deadline_admitted" not in caplog.text
+    assert "admitted=0 budget_overrun=1" in caplog.text
+    assert "admitted_budget_overrun=0" in caplog.text
 
 
 def test_expired_plan_fails_without_side_effects(tmp_path):

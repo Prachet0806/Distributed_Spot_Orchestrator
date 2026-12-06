@@ -96,6 +96,14 @@ def restore_status(
     }
 
 
+def _read_boot_provider(identity_path):
+    boot_path = Path(identity_path)
+    boot_stat = boot_path.stat()
+    if os.name == "posix" and (boot_stat.st_uid != 0 or boot_stat.st_mode & 0o077):
+        raise PermissionError("worker boot identity must be private to root")
+    return json.loads(boot_path.read_text()).get("provider")
+
+
 def run_restore(
     operation_id,
     images_dir,
@@ -117,11 +125,7 @@ def run_restore(
             images_root=images_root,
             identity_lookup=identity_lookup,
         )
-    boot_path = Path(identity_path)
-    boot_stat = boot_path.stat()
-    if os.name == "posix" and (boot_stat.st_uid != 0 or boot_stat.st_mode & 0o077):
-        raise PermissionError("worker boot identity must be private to root")
-    provider = json.loads(boot_path.read_text()).get("provider")
+    provider = _read_boot_provider(identity_path)
     if provider == "aws":
         from worker.storage_quota import require_storage_quota
 

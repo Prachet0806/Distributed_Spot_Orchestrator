@@ -7,10 +7,8 @@ NEVER silent: they flow through `refusal_sink` (T4 → reconciliation event
 lane) and fail the fencing step closed — a refused fence is not a
 confirmed fence (Protocols #4).
 
-Live cutover is scheduled, not wired: `main.py` keeps the raw SSH
-kill/verify hooks until workers ship a controller endpoint + instance-id
-→ SSH-host resolution (Tracks A5/C2/D3). The emulated path binds a direct
-in-process channel (see tests).
+The live path in `main.py` sends commands to the installed worker controller.
+The emulated path binds a direct in-process channel.
 """
 
 from __future__ import annotations
@@ -97,9 +95,12 @@ def make_controller_fence_hooks(
     def _send(host: str, command: dict[str, Any]) -> dict[str, Any]:
         try:
             channel = command_channel_factory(host)
-            return channel(command)
+            result = channel(command)
         except Exception as exc:
             raise RuntimeError(f"controller channel failed: {exc}")
+        if not isinstance(result, dict):
+            raise RuntimeError("controller returned a malformed response")
+        return result
 
     def _handle_refusal(result: dict[str, Any], action: str, plan=None):
         refusal = result.get("refusal") or {
@@ -137,7 +138,7 @@ def make_controller_fence_hooks(
                 "pid": int(pid),
             },
         )
-        if not result.get("accepted"):
+        if result.get("accepted") is not True:
             _handle_refusal(result, "terminate", plan)
         # Signal-sent is not fence-confirmed: _verify decides confirmation.
 
@@ -156,9 +157,9 @@ def make_controller_fence_hooks(
                 "pid": int(pid),
             },
         )
-        if not result.get("accepted"):
+        if result.get("accepted") is not True:
             _handle_refusal(result, "verify", plan)
-        return bool(result.get("process_dead", False))
+        return result.get("process_dead") is True
 
     def _invalidate(plan):
         return True

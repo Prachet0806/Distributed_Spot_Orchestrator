@@ -281,6 +281,16 @@ resource "aws_iam_policy" "orchestrator_dynamodb_policy" {
         ]
       },
       {
+        Sid      = "RemoveHandledSpotNotices"
+        Effect   = "Allow"
+        Action   = ["dynamodb:DeleteItem"]
+        Resource = aws_dynamodb_table.event_ledger.arn
+        Condition = {
+          "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["spot-notice#*"] }
+          Null                      = { "dynamodb:LeadingKeys" = "false" }
+        }
+      },
+      {
         Sid    = "ControlPlaneIndexAccess"
         Effect = "Allow"
         Action = [

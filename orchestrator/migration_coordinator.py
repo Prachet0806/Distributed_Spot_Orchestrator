@@ -62,6 +62,8 @@ class MigrationExecutionState:
     execution_epoch: int = 0
     expected_epoch: int = 0  # registry epoch we expect (rotates at fencing)
     deadline_exceeded: bool = False
+    deadline_budget_admitted: bool = False
+    phase_seconds: dict[str, float] = field(default_factory=dict)
     abort_requested: bool = False
     replan_requested: str | None = None
     replan_context: dict = field(default_factory=dict)
@@ -377,41 +379,41 @@ class MigrationCoordinator:
                     active_migration_id=plan.migration_id,
                 )
             self._transition_to(MigrationState.PRECHECKING, on_state_change)
-            self._execute_prechecking()
+            self._time_phase("prechecking", self._execute_prechecking)
 
             if plan.regime == MigrationRegime.EMERGENCY:
                 self._execute_emergency_preparation(plan, on_state_change)
             else:
                 self._transition_to(MigrationState.CHECKPOINTING, on_state_change)
-                self._execute_checkpointing()
+                self._time_phase("checkpointing", self._execute_checkpointing)
 
                 self._transition_to(MigrationState.PERSISTING, on_state_change)
-                self._execute_persisting()
+                self._time_phase("persisting", self._execute_persisting)
 
                 self._transition_to(MigrationState.PROVISIONING, on_state_change)
-                self._execute_provisioning()
+                self._time_phase("provisioning", self._execute_provisioning)
 
             self._final_gate(plan, "TRANSFER")
             self._transition_to(MigrationState.TRANSFERRING, on_state_change)
-            self._execute_transferring()
+            self._time_phase("transferring", self._execute_transferring)
 
             self._final_gate(plan, "RESTORE")
             self._transition_to(MigrationState.RESTORING, on_state_change)
-            self._execute_restoring()
+            self._time_phase("restoring", self._execute_restoring)
 
             self._final_gate(plan, "FENCE")
             self._transition_to(MigrationState.FENCING, on_state_change)
-            self._execute_fencing()
+            self._time_phase("fencing", self._execute_fencing)
 
             self._transition_to(MigrationState.VALIDATING, on_state_change)
-            self._execute_validating()
+            self._time_phase("validating", self._execute_validating)
 
             self._final_gate(plan, "ACTIVATE")
             self._transition_to(MigrationState.ACTIVATING, on_state_change)
-            self._execute_activating()
+            self._time_phase("activating", self._execute_activating)
 
             self._transition_to(MigrationState.FINALIZING, on_state_change)
-            self._execute_finalizing()
+            self._time_phase("finalizing", self._execute_finalizing)
 
             self._transition_to(MigrationState.SUCCESS, on_state_change)
             self._release_pool_slot()
@@ -436,10 +438,49 @@ class MigrationCoordinator:
         except Exception as e:
             logger.exception(f"Migration {plan.migration_id} unexpected error: {e}")
             self._handle_failure(f"Unexpected error: {e}")
+        finally:
+            self._log_emergency_deadline()
 
         return self._execution_state
 
     # -- phases --
+    def _time_phase(self, name, execute):
+        state = self._execution_state
+        started = self._monotonic()
+        try:
+            execute()
+        finally:
+            # Parallel emergency branches write different keys. Log after the join.
+            state.phase_seconds[name] = self._monotonic() - started
+
+    def _log_emergency_deadline(self):
+        state = self._execution_state
+        plan = state.plan
+        if plan.regime != MigrationRegime.EMERGENCY:
+            return
+        predicted = {step.name: step.estimated_seconds for step in plan.steps}
+        for phase, actual in state.phase_seconds.items():
+            logger.info(
+                "emergency_phase_timing migration_id=%s phase=%s predicted_seconds=%s actual_seconds=%.3f",
+                plan.migration_id, phase, predicted.get(phase), actual,
+            )
+        remaining = self._deadline_remaining(plan)
+        admitted = state.deadline_budget_admitted
+        margin_consumed = remaining is not None and remaining < plan.safety_margin_seconds
+        deadline_missed = remaining is not None and remaining < 0
+        budget_overrun = state.deadline_exceeded or margin_consumed
+        logger.info(
+            "emergency_deadline_result migration_id=%s outcome=%s admitted=%d "
+            "budget_overrun=%d margin_consumed=%d deadline_missed=%d "
+            "admitted_budget_overrun=%d admitted_margin_consumed=%d admitted_deadline_missed=%d "
+            "fencing_confirmed=%d",
+            plan.migration_id, state.current_state.value, admitted,
+            budget_overrun, margin_consumed, deadline_missed,
+            admitted and budget_overrun,
+            admitted and margin_consumed, admitted and deadline_missed,
+            state.fencing_confirmed,
+        )
+
     def request_preemption(self):
         state = self._execution_state
         if (
@@ -471,14 +512,14 @@ class MigrationCoordinator:
 
         def _checkpoint_branch():
             try:
-                self._execute_checkpointing()
-                self._execute_persisting()
+                self._time_phase("checkpointing", self._execute_checkpointing)
+                self._time_phase("persisting", self._execute_persisting)
             except Exception as e:  # noqa: BLE001 — collected for join
                 branch_errors["checkpoint"] = e
 
         def _provision_branch():
             try:
-                self._execute_provisioning()
+                self._time_phase("provisioning", self._execute_provisioning)
             except Exception as e:  # noqa: BLE001 — collected for join
                 branch_errors["provision"] = e
 
@@ -1063,16 +1104,19 @@ class MigrationCoordinator:
     def _elapsed_mono(self) -> float:
         return self._monotonic() - self._start_mono
 
-    def _check_deadline_budget(self, plan: MigrationPlan):
-        if plan.regime != MigrationRegime.EMERGENCY:
-            return
-        remaining = None
+    def _deadline_remaining(self, plan: MigrationPlan) -> float | None:
         if plan.absolute_deadline is not None:
             _now = as_utc(utc_now())
             deadline = as_utc(plan.absolute_deadline)
-            remaining = (deadline - _now).total_seconds()
-        elif plan.deadline_seconds:
-            remaining = plan.deadline_seconds - self._elapsed_mono()
+            return (deadline - _now).total_seconds()
+        if plan.deadline_seconds:
+            return plan.deadline_seconds - self._elapsed_mono()
+        return None
+
+    def _check_deadline_budget(self, plan: MigrationPlan):
+        if plan.regime != MigrationRegime.EMERGENCY:
+            return
+        remaining = self._deadline_remaining(plan)
         if remaining is None:
             return
         durations = {step.name.lower(): step.estimated_seconds for step in plan.steps}
@@ -1111,6 +1155,13 @@ class MigrationCoordinator:
                 return
             raise DeadlineExceeded(
                 f"Insufficient deadline budget: {remaining:.0f}s remaining, {required:.0f}s required"
+            )
+        if phase == "prechecking" and not self._execution_state.deadline_budget_admitted:
+            self._execution_state.deadline_budget_admitted = True
+            logger.info(
+                "emergency_deadline_admitted migration_id=%s available_seconds=%.3f "
+                "required_seconds=%.3f safety_margin_seconds=%.3f",
+                plan.migration_id, remaining, required, plan.safety_margin_seconds,
             )
 
     def _final_gate(self, plan: MigrationPlan, step: str):
@@ -1183,8 +1234,8 @@ class MigrationCoordinator:
     def _fence_verify_hook(self, plan: MigrationPlan):
         if self._fence_verify is not None:
             result = self._fence_verify(plan)
-            if result is False:
-                raise MigrationFailed("Source still alive after fence")
+            if result is not True:
+                raise MigrationFailed("Source termination unverified after fence")
             return
         raise MigrationFailed(
             "No fence-verify hook configured: fence confirmation refused"

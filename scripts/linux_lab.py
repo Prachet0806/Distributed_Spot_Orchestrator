@@ -20,6 +20,7 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -50,8 +51,6 @@ def wait_completion(path, timeout):
 def eventbridge_interruption(endpoint, registry):
     """Publish a synthetic native notice and consume it with IMDS reads disabled."""
     from types import SimpleNamespace
-    from uuid import uuid4
-
     import boto3
     from common_time import utc_now
     from orchestrator import interruption_ingestion
@@ -121,29 +120,55 @@ def eventbridge_interruption(endpoint, registry):
         sqs.delete_queue(QueueUrl=url)
 
 
+LAB_TIMING_PROFILE = "native-linux-prestarted-workers/v2"
+LAB_PHASE_FLOORS = {
+    "prechecking": 1, "checkpointing": 1, "persisting": 1,
+    "provisioning": 1, "transferring": 1, "restoring": 1,
+    "fencing": 5, "validating": 1, "activating": 1, "finalizing": 1,
+}
+
+
 def measured_phase_durations(directory, evidence):
-    """Use the observed maximum per phase for the matching native lab profile."""
+    """Use P95 wall timings from successful runs of the same local lab profile."""
+    from orchestrator.recovery_feasibility import _percentile
+
     samples = [
         json.loads(path.read_text())
         for path in sorted(Path(directory).glob("pair-*-migration/linux-evidence.json"))
     ]
-    if len(samples) < 3 or any(
-        sample.get("outcome") != "SUCCESS"
-        or not sample.get("final_output_equivalent")
-        or any(sample.get(key) != evidence.get(key) for key in (
-            "kernel", "criu_sha256", "control_digest", "workload_sha256", "hardened",
-        ))
-        for sample in samples
-    ):
-        raise ValueError("Timing evidence requires three successful matching lab migrations")
-    phases = (
-        "prechecking", "checkpointing", "persisting", "provisioning", "transferring",
-        "restoring", "fencing", "validating", "activating", "finalizing",
+    profile_keys = (
+        "timing_profile", "evidence_level", "kernel", "criu_sha256",
+        "python", "libc", "worker_isolation", "control_digest", "workload_sha256",
+        "hardened", "timing_backend_id", "timing_controller_sha256", "guest_resources",
     )
-    return {
-        phase: max(1, math.ceil(max(sample["phase_seconds"][phase] for sample in samples)))
-        for phase in phases
-    }, len(samples)
+    if (
+        evidence.get("aws") != "NOT_RUN"
+        or evidence.get("timing_profile") != LAB_TIMING_PROFILE
+        or evidence.get("evidence_level") != "real-criu-native"
+        or any(evidence.get(key) is None for key in profile_keys)
+        or len(samples) < 5
+        or any(not sample.get("timing_run_id") for sample in samples)
+        or len({sample["timing_run_id"] for sample in samples}) != len(samples)
+        or any(
+            sample.get("outcome") != "SUCCESS"
+            or not sample.get("final_output_equivalent")
+            or sample.get("aws") != "NOT_RUN"
+            or any(sample.get(key) != evidence[key] for key in profile_keys)
+            for sample in samples
+        )
+    ):
+        raise ValueError("Timing evidence requires five successful matching native lab migrations")
+    estimates = {}
+    for phase, floor in LAB_PHASE_FLOORS.items():
+        times = [sample.get("phase_seconds", {}).get(phase) for sample in samples]
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value < 0
+            for value in times
+        ):
+            raise ValueError(f"Missing or invalid timing evidence for {phase}")
+        estimates[phase] = max(floor, math.ceil(_percentile(sorted(times), 95)))
+    return estimates, len(samples)
 
 
 def main():
@@ -185,6 +210,8 @@ def main():
         parser.error("--default-safety-margin requires --eventbridge-interruption")
     if args.emergency_timing_evidence and not args.eventbridge_interruption:
         parser.error("--emergency-timing-evidence requires --eventbridge-interruption")
+    if args.emergency_timing_evidence and not os.environ.get("SPOT_LAB_BACKEND_ID"):
+        parser.error("--emergency-timing-evidence requires SPOT_LAB_BACKEND_ID")
     if args.eventbridge_interruption:
         if not args.hardened or args.baseline or args.lose_response or args.recover:
             parser.error("--eventbridge-interruption requires --hardened and a normal migration run")
@@ -225,6 +252,14 @@ def main():
     from storage.s3_manager import S3Manager
     from worker.transport import SSHWorkerTransport
 
+    controller_files = (
+        "scripts/linux_lab.py", "orchestrator/migration_coordinator.py",
+        "orchestrator/migration_planner.py", "orchestrator/utils.py",
+    )
+    controller_digest = hashlib.sha256(b"".join(
+        hashlib.sha256((ROOT / path).read_bytes()).digest()
+        for path in controller_files
+    )).hexdigest()
     evidence = {
         "kernel": run(["uname", "-r"]),
         "criu": run(["criu", "--version"]),
@@ -238,6 +273,14 @@ def main():
         else "real-criu-native",
         "aws": "NOT_RUN",
         "worker_isolation": "PID and mount namespaces",
+        "timing_profile": LAB_TIMING_PROFILE,
+        "timing_run_id": uuid4().hex,
+        "timing_backend_id": os.environ.get("SPOT_LAB_BACKEND_ID") if args.cli else None,
+        "timing_controller_sha256": controller_digest,
+        "guest_resources": {
+            "cpus": len(os.sched_getaffinity(0)),
+            "memory_mib": os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 ** 2),
+        },
         "checks": [],
     }
     output = Path(args.output).resolve()
@@ -826,22 +869,9 @@ def main():
                     coordinator._execute_fencing = interrupt_boundary
                 else:
                     coordinator.activation_handler = interrupt_boundary
-            phase_seconds = {}
-            phase_started = start
-
-            def record_phase(old, new):
-                nonlocal phase_started
-                if old.value != "PLANNED":
-                    now = time.monotonic()
-                    name = old.value.lower()
-                    phase_seconds[name] = phase_seconds.get(name, 0) + now - phase_started
-                    phase_started = now
-
-            outcome = coordinator.execute_plan(plan, record_phase)
+            outcome = coordinator.execute_plan(plan)
             execution_elapsed = time.monotonic() - start
-            if outcome.current_state.value == "SUCCESS":
-                phase_seconds["finalizing"] += time.monotonic() - phase_started
-                evidence["phase_seconds"] = phase_seconds
+            evidence["phase_seconds"] = outcome.phase_seconds
             _mark_plan_outcome(
                 plans,
                 plan,

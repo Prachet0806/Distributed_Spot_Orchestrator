@@ -2,12 +2,14 @@
 
 import os
 import tarfile
+from datetime import datetime
+from unittest.mock import Mock
 
 import boto3
 import pytest
 from moto import mock_aws
 
-from orchestrator.event_ledger import EventLedger
+from orchestrator.event_ledger import EVENT_RETENTION, EventLedger
 from orchestrator.models_v2 import (
     CheckpointRef,
     MigrationPlanV2,
@@ -204,6 +206,38 @@ def test_event_ledger_dedup_per_consumer():
     ledger.mark_completed("e1", "c1")
     assert ledger.has_processed("e1", "c1") is True
     assert ledger.has_processed("e1", "c2") is False
+
+
+def test_durable_event_ledger_sets_numeric_ttl_and_reads_retries_consistently(aws_env):
+    with mock_aws():
+        dynamodb = boto3.resource("dynamodb", region_name="us-east-1")
+        table = dynamodb.create_table(
+            TableName="ledger",
+            KeySchema=[
+                {"AttributeName": "event_id", "KeyType": "HASH"},
+                {"AttributeName": "consumer_id", "KeyType": "RANGE"},
+            ],
+            AttributeDefinitions=[
+                {"AttributeName": "event_id", "AttributeType": "S"},
+                {"AttributeName": "consumer_id", "AttributeType": "S"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        observed_table = Mock(wraps=table)
+        ledger = EventLedger(table.name, Mock(Table=Mock(return_value=observed_table)))
+        key = {"event_id": "event", "consumer_id": "consumer"}
+        assert ledger.record_and_check("event", "consumer") is True
+        row = table.get_item(Key=key)["Item"]
+        assert row["expires_at"] == int(
+            (datetime.fromisoformat(row["received_at"]) + EVENT_RETENTION).timestamp()
+        )
+        ledger.mark_processing("event", "consumer")
+        ledger.mark_failed("event", "consumer", "retryable")
+        assert ledger.record_and_check("event", "consumer") is True
+        observed_table.get_item.assert_called_once_with(Key=key, ConsistentRead=True)
+        ledger.mark_completed("event", "consumer")
+        assert ledger.record_and_check("event", "consumer") is False
+        assert table.get_item(Key=key)["Item"]["expires_at"] == row["expires_at"]
 
 
 def test_s3_round_trip_and_checksum_gate(aws_env, tmp_path):

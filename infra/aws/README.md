@@ -1,6 +1,6 @@
 # Terraform Infrastructure for Spot Arbitrage Cluster
 
-This directory contains the V2 Terraform configuration: worker networking/compute plus the control-plane state layer (7 DynamoDB tables, KMS checkpoint key, hardened S3 checkpoint bucket). Static guards live in `tests/test_infra_tf.py` (no `terraform` binary needed in CI).
+This directory contains the V2 Terraform configuration for worker networking and compute, DynamoDB control-plane state, checkpoint storage, and Spot notice delivery. Static guards live in `tests/test_infra_tf.py`.
 
 > **Status: never applied.** Do not treat outputs below as provisioned. Live deployment belongs to the final acceptance gate in the [MVP roadmap](../../docs/mvp-and-product-roadmap.md).
 
@@ -51,8 +51,9 @@ This directory contains the V2 Terraform configuration: worker networking/comput
 - `main.tf` - S3 checkpoint bucket (hardened) + optional demo spot worker
 - `networking.tf` - Security groups (CPR → worker SSH only)
 - `iam.tf` - Worker/instance roles (checkpoint bucket + KMS decrypt scope)
-- `dynamodb.tf` - 7 V2 state tables (`job_registry`, `candidate_pools`, `plans`, `event_ledger`, `checkpoints`, `audit`, `migration_history`) with `StateIndex`, ledger composite key (`event_id` + `consumer_id`), `LineageIndex`
-- `kms.tf` - `aws_kms_key.checkpoint_key` for SSE-KMS checkpoint encryption
+- `dynamodb.tf` - 11 V2 state tables with point-in-time recovery, including the event ledger for dispatcher deduplication and pending Spot notices
+- `kms.tf` - Separate customer-managed keys for S3 checkpoints and DynamoDB state
+- `access_logs.tf` - Private, TLS-only S3 access log destination with a 90-day current-object lifecycle
 - `variables.tf` - Input variable definitions
 - `outputs.tf` - Output values (see below)
 - `userdata.sh` - Bootstrap script for instances (identity/bootstrap only per ADR-018; fleet code comes from the baked AMI)
@@ -115,7 +116,9 @@ verify those controls on the baked image before admitting a job.
 - Security group only allows SSH from `my_ip` (CPR channel), paired to the CPR security group
 - IAM roles scope workers to checkpoint-bucket + KMS-decrypt; verify the deployed policy against the current least-privilege design before use
 - S3 checkpoint bucket: versioning + SSE-KMS (`checkpoint_key`) + incomplete-multipart abort + public-access block
-- DynamoDB state tables; point-in-time recovery drills remain part of operational qualification
+- DynamoDB state tables use a dedicated customer-managed key. Verify key permissions and point-in-time recovery during live qualification.
+- Checkpoint access logs use SSE-S3 as required for reliable S3 server access log delivery. The log destination has no recursive access logging. [AWS server access logging guidance](https://docs.aws.amazon.com/AmazonS3/latest/userguide/enable-server-access-logging.html)
+- The checkpoint and log buckets remain in the home region under [ADR-020](../../docs/adr/ADR-020-cpr-ha.md). Checkpoint verification is driven by the orchestrator, and neither bucket has an S3 notification subscriber.
 - Spot instances can be terminated by AWS at any time
 - `EMU_TRUST_MODE` must be unset on the AWS path; CI asserts the default
 - Always use `terraform destroy` when done to avoid charges

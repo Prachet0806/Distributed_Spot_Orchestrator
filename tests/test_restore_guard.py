@@ -3,10 +3,13 @@
 import hashlib
 import json
 import subprocess
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from orchestrator.criu_handlers import make_restore_status_provider_for
+from worker import restore_guard
 from worker.restore_guard import WRAPPER, restore_status, run_restore
 
 
@@ -17,6 +20,26 @@ def local_identity(tmp_path):
     return path
 
 
+@pytest.fixture
+def trusted_identity(monkeypatch):
+    monkeypatch.setattr(
+        restore_guard, "_read_boot_provider",
+        lambda path: json.loads(path.read_text())["provider"],
+    )
+
+
+@pytest.mark.parametrize("uid,mode", [(1001, 0o600), (0, 0o640)])
+def test_boot_identity_rejects_untrusted_ownership_or_permissions(monkeypatch, uid, mode):
+    path = Mock()
+    path.stat.return_value = SimpleNamespace(st_uid=uid, st_mode=mode)
+    monkeypatch.setattr(restore_guard, "Path", lambda _: path)
+    monkeypatch.setattr(restore_guard, "os", SimpleNamespace(name="posix"))
+    with pytest.raises(PermissionError, match="private to root"):
+        restore_guard._read_boot_provider("identity.json")
+    path.read_text.assert_not_called()
+
+
+@pytest.mark.usefixtures("trusted_identity")
 def test_restore_receipt_replay_uses_original_contained_process(tmp_path):
     images_root = tmp_path / "images"
     images = images_root / "chk-1"
@@ -52,6 +75,7 @@ def test_restore_receipt_replay_uses_original_contained_process(tmp_path):
     assert len(calls) == 1
 
 
+@pytest.mark.usefixtures("trusted_identity")
 def test_issued_restore_without_receipt_is_unknown_and_never_retried(tmp_path):
     images_root = tmp_path / "images"
     images = images_root / "chk-1"
@@ -82,6 +106,7 @@ def test_issued_restore_without_receipt_is_unknown_and_never_retried(tmp_path):
         )
 
 
+@pytest.mark.usefixtures("trusted_identity")
 def test_restore_status_requires_same_stopped_pid(tmp_path):
     images_root = tmp_path / "images"
     images = images_root / "chk-1"
@@ -125,6 +150,7 @@ def test_restore_status_requires_same_stopped_pid(tmp_path):
     )
 
 
+@pytest.mark.usefixtures("trusted_identity")
 def test_aws_restore_revalidates_and_pins_script_before_criu(tmp_path, monkeypatch):
     monkeypatch.setattr("worker.storage_quota.require_storage_quota", lambda: {})
     images_root = tmp_path / "images"

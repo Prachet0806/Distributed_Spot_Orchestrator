@@ -212,6 +212,18 @@ def _unknown_ops(out):
     return [o for o in out.operations if o.status == "UNKNOWN"]
 
 
+@pytest.mark.parametrize("proof", [None, "false", 0, False, 1])
+def test_acknowledged_fence_requires_explicit_death_proof(tmp_path, proof):
+    registry = _registry(tmp_path)
+    coordinator, calls = _coordinator(registry)
+    coordinator._fence_verify = lambda _: proof
+    outcome = coordinator.execute_plan(_plan())
+    assert calls == ["invalidate", "terminate"]
+    assert outcome.current_state != MigrationState.SUCCESS
+    assert not outcome.fencing_confirmed
+    assert registry.get("job-1")["execution_epoch"] == 0
+
+
 @pytest.mark.parametrize("proof", [True, False, None])
 def test_lost_fence_response_requires_explicit_death_proof(tmp_path, proof):
     coordinator, calls = _coordinator(_registry(tmp_path))

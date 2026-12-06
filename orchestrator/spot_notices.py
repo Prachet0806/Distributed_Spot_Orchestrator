@@ -1,14 +1,17 @@
 """Normalize native EC2 notifications and persist them before acknowledging SQS."""
 
+import hashlib
 import json
 import logging
 import os
 from datetime import timedelta
 
+from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
 from botocore.config import Config
 
 from common_time import utc_now
+from orchestrator.event_ledger import EVENT_RETENTION
 from orchestrator.interruption_ingestion import parse_flag_doc
 from orchestrator.metrics import get_metrics
 
@@ -24,7 +27,8 @@ def normalize_event(event, *, region, account):
         event.get("source"), event.get("region"), event.get("account")
     ) != ("aws.ec2", region, account):
         return None
-    kind = EVENT_KINDS.get(event.get("detail-type"))
+    event_type = event.get("detail-type")
+    kind = EVENT_KINDS.get(event_type) if isinstance(event_type, str) else None
     detail = event.get("detail")
     if not kind or not isinstance(detail, dict):
         return None
@@ -32,12 +36,13 @@ def normalize_event(event, *, region, account):
     action = detail.get("instance-action")
     if not isinstance(instance, str) or not instance.startswith("i-"):
         return None
-    if kind == "interruption" and action not in {"terminate", "stop", "hibernate"}:
+    if kind == "interruption" and action not in ("terminate", "stop", "hibernate"):
         return None
-    return {
+    doc = {
         "kind": kind, "detected_at": event.get("time"), "instance_id": instance,
         "source": "eventbridge", "action": action,
     }
+    return doc if parse_flag_doc(doc) else None
 
 
 def select_notice(job, *documents, now=None):
@@ -72,13 +77,16 @@ def select_notice(job, *documents, now=None):
 
 
 class SpotNoticeQueues:
-    def __init__(self, queues, account):
+    def __init__(self, queues, account, inbox):
         self.queues = queues
         self.account = account
+        self.inbox = inbox
         self.failures = set()
+        if queues and inbox is None:
+            raise ValueError("Spot notice queues require a durable inbox")
 
     @classmethod
-    def from_environment(cls, session):
+    def from_environment(cls, session, ledger):
         urls = json.loads(os.getenv("SPOT_EVENT_QUEUE_URLS", "{}"))
         account = os.getenv("SPOT_EVENT_ACCOUNT_ID")
         if not isinstance(urls, dict) or (urls and not account):
@@ -88,18 +96,20 @@ class SpotNoticeQueues:
                 "sqs", region_name=region,
                 config=Config(connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 1}),
             ), url)
-             for region, url in urls.items()}, account
+             for region, url in urls.items()}, account,
+            ledger.dynamodb.Table(ledger.table_name) if urls and ledger.dynamodb else None,
         )
 
     def poll(self, jobs, registry, guard):
         owners = {
             (job["region"], job["instance_id"]): job
             for job in jobs
-            if job.get("region") and job.get("instance_id")
+            if job and job.get("region") in self.queues and job.get("instance_id")
             and job["state"] in {"RUNNING", "MIGRATING"}
         }
         self.failures.intersection_update(self.queues)
         for region, (client, url) in self.queues.items():
+            self.failures.discard(region)
             try:
                 response = client.receive_message(
                     QueueUrl=url, WaitTimeSeconds=0, MaxNumberOfMessages=10,
@@ -113,19 +123,31 @@ class SpotNoticeQueues:
                             "spot_notice_queue_age_seconds",
                             max(0.0, utc_now().timestamp() - int(stamp) / 1000),
                         )
-                    self._consume(region, message, owners, registry)
+                    self._persist(region, message)
                     client.delete_message(QueueUrl=url, ReceiptHandle=message["ReceiptHandle"])
-                self.failures.discard(region)
             except (BotoCoreError, ClientError, RuntimeError):
-                self.failures.add(region)
-                get_metrics().inc("spot_notice_queue_error_total")
-                LOG.exception("Spot notice queue processing failed in %s", region)
+                self._report_failure(region)
+        for key, job in owners.items():
+            try:
+                guard()
+                self._attach_pending(job, registry, guard, owners, key)
+            except (BotoCoreError, ClientError, RuntimeError):
+                self._report_failure(key[0])
         return [
-            owners.get((job.get("region"), job.get("instance_id")), job)
+            owners.get((job.get("region"), job.get("instance_id")), job) if job else job
             for job in jobs
         ]
 
-    def _consume(self, region, message, owners, registry):
+    def _report_failure(self, region):
+        self.failures.add(region)
+        get_metrics().inc("spot_notice_queue_error_total")
+        LOG.exception("Spot notice queue processing failed in %s", region)
+
+    @staticmethod
+    def _partition(region, instance_id):
+        return f"spot-notice#{region}#{instance_id}"
+
+    def _persist(self, region, message):
         try:
             event = json.loads(message["Body"])
         except (KeyError, ValueError, TypeError):
@@ -134,15 +156,47 @@ class SpotNoticeQueues:
         if doc is None:
             LOG.warning("Ignoring malformed or untrusted Spot event in %s", region)
             return
-        key = (region, doc["instance_id"])
-        job = owners.get(key)
-        if job is None:
-            return
-        doc["execution_epoch"] = job["execution_epoch"]
-        old = job.get("spot_notice")
-        selected = select_notice(job, old, doc)
-        if selected is doc:
-            owners[key] = registry.transition(
-                job["job_id"], job["state"], expected_version=job["version"],
-                expected_epoch=job["execution_epoch"], spot_notice=doc,
+        event_id = event.get("id")
+        identity = event_id if isinstance(event_id, str) and event_id else message["Body"]
+        try:
+            self.inbox.put_item(
+                Item={
+                    "event_id": self._partition(region, doc["instance_id"]),
+                    "consumer_id": hashlib.sha256(identity.encode()).hexdigest(),
+                    "raw_event": message["Body"],
+                    "expires_at": int((utc_now() + EVENT_RETENTION).timestamp()),
+                },
+                ConditionExpression="attribute_not_exists(event_id)",
             )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+
+    def _attach_pending(self, job, registry, guard, owners, key):
+        query = {
+            "KeyConditionExpression": Key("event_id").eq(self._partition(*key)),
+            "ConsistentRead": True,
+        }
+        while True:
+            page = self.inbox.query(**query)
+            now = utc_now()
+            for item in page["Items"]:
+                if item["expires_at"] > int(now.timestamp()):
+                    doc = normalize_event(json.loads(item["raw_event"]), region=key[0], account=self.account)
+                    if doc is not None:
+                        if parse_flag_doc(doc)["detected_at"] > now + timedelta(seconds=5):
+                            continue
+                        doc["execution_epoch"] = job["execution_epoch"]
+                        if select_notice(job, job.get("spot_notice"), doc, now=now) is doc:
+                            guard()
+                            job = owners[key] = registry.transition(
+                                job["job_id"], job["state"], expected_version=job["version"],
+                                expected_epoch=job["execution_epoch"], spot_notice=doc,
+                            )
+                guard()
+                self.inbox.delete_item(Key={
+                    "event_id": item["event_id"], "consumer_id": item["consumer_id"],
+                })
+            if "LastEvaluatedKey" not in page:
+                return
+            query["ExclusiveStartKey"] = page["LastEvaluatedKey"]

@@ -277,6 +277,38 @@ def test_client_verify_alive_is_not_confirmed():
     assert hooks["verify"](_Plan()) is False
 
 
+@pytest.mark.parametrize("response", [
+    {"accepted": True},
+    {"accepted": True, "process_dead": None},
+    {"accepted": True, "process_dead": "false"},
+    {"accepted": True, "process_dead": 0},
+    {"accepted": True, "process_dead": False},
+    {"accepted": True, "process_dead": 1},
+])
+def test_client_requires_boolean_process_death(response):
+    hooks = wctl.make_controller_fence_hooks(
+        lambda host: lambda command: response,
+        lambda plan: {"host": "target", "pid": 42, "instance_id": "i-1"},
+    )
+    assert hooks["verify"](object()) is False
+
+
+@pytest.mark.parametrize("response", [
+    {"process_dead": True},
+    {"accepted": "true", "process_dead": True},
+    {"accepted": 1, "process_dead": True},
+    {"accepted": False, "process_dead": True},
+    None,
+])
+def test_client_rejects_ambiguous_acceptance(response):
+    hooks = wctl.make_controller_fence_hooks(
+        lambda host: lambda command: response,
+        lambda plan: {"host": "target", "pid": 42, "instance_id": "i-1"},
+    )
+    with pytest.raises(RuntimeError, match="refused|malformed"):
+        hooks["verify"](object())
+
+
 # -- coordinator integration: fenced through the controller --
 def _est():
     return WorkloadEstimate(

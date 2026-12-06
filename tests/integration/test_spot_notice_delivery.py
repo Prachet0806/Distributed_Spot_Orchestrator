@@ -10,11 +10,12 @@ from unittest.mock import Mock
 
 import boto3
 import pytest
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from moto import mock_aws
 
 from common_time import utc_now
 from orchestrator import interruption_ingestion
+from orchestrator.event_ledger import EventLedger
 from orchestrator.main import _job_regime
 from orchestrator.policy_engine import MigrationRegime
 from orchestrator.spot_notices import EVENT_KINDS, SpotNoticeQueues, select_notice
@@ -65,7 +66,9 @@ def test_queue_outage_does_not_discard_worker_notice():
         EndpointConnectionError(endpoint_url="http://127.0.0.1:4566"),
         {},
     ]
-    queue = SpotNoticeQueues({"us-east-1": (client, "local")}, "000000000000")
+    inbox = Mock()
+    inbox.query.return_value = {"Items": []}
+    queue = SpotNoticeQueues({"us-east-1": (client, "local")}, "000000000000", inbox)
     job = {"job_id": "job", "state": "RUNNING", "instance_id": "i-1", "region": "us-east-1"}
     registry = Mock()
     assert queue.poll([job], registry, guard) == [job]
@@ -74,6 +77,111 @@ def test_queue_outage_does_not_discard_worker_notice():
     assert queue.failures == set()
     registry.transition.assert_not_called()
     client.delete_message.assert_not_called()
+
+
+def create_inbox(ddb, name):
+    table = ddb.create_table(
+        TableName=name,
+        KeySchema=[
+            {"AttributeName": "event_id", "KeyType": "HASH"},
+            {"AttributeName": "consumer_id", "KeyType": "RANGE"},
+        ],
+        AttributeDefinitions=[
+            {"AttributeName": "event_id", "AttributeType": "S"},
+            {"AttributeName": "consumer_id", "AttributeType": "S"},
+        ],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    table.wait_until_exists()
+    return table
+
+
+@pytest.mark.parametrize("delayed_registration", [False, True])
+@mock_aws
+def test_shared_queue_survives_single_job_poll_and_consumer_restart(
+    monkeypatch, delayed_registration,
+):
+    region = "us-east-1"
+    session = boto3.Session(
+        region_name=region, aws_access_key_id="test", aws_secret_access_key="test",
+    )
+    sqs = session.client("sqs")
+    ddb = session.resource("dynamodb")
+    account = session.client("sts").get_caller_identity()["Account"]
+    url = sqs.create_queue(QueueName="shared-notices", Attributes={"VisibilityTimeout": "0"})["QueueUrl"]
+    inbox = create_inbox(ddb, "notice-inbox")
+    registry_table = ddb.create_table(
+        TableName="shared-registry",
+        KeySchema=[{"AttributeName": "job_id", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "job_id", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    registry = DynamoRegistry(registry_table.name, dynamodb_resource=ddb)
+    registry.create("job-a", state="RUNNING", region=region, instance_id="i-a")
+    if not delayed_registration:
+        registry.create("job-b", state="RUNNING", region=region, instance_id="i-b")
+    ledger = EventLedger(inbox.name, ddb)
+    monkeypatch.setenv("SPOT_EVENT_QUEUE_URLS", json.dumps({region: url}))
+    monkeypatch.setenv("SPOT_EVENT_ACCOUNT_ID", account)
+    consumer = SpotNoticeQueues.from_environment(session, ledger)
+    guard = Mock()
+    event = {
+        "id": "event-b", "source": "aws.ec2", "region": region, "account": account,
+        "detail-type": "EC2 Spot Instance Interruption Warning",
+        "time": utc_now().isoformat(),
+        "detail": {"instance-id": "i-b", "instance-action": "terminate"},
+    }
+    body = json.dumps(event)
+    sqs.send_message(QueueUrl=url, MessageBody=body)
+
+    [job_a] = consumer.poll([registry.get("job-a")], registry, guard)
+    assert job_a.get("spot_notice") is None
+    assert sqs.receive_message(QueueUrl=url).get("Messages", []) == []
+    [pending] = inbox.scan()["Items"]
+    assert pending["raw_event"] == body
+    assert pending["expires_at"] > int(utc_now().timestamp())
+
+    restarted = SpotNoticeQueues.from_environment(session, ledger)
+    if delayed_registration:
+        # Simulate an at-least-once redelivery before the owner is registered.
+        sqs.send_message(QueueUrl=url, MessageBody=body)
+        restarted.poll([registry.get("job-a")], registry, guard)
+        assert inbox.scan()["Items"] == [pending]
+        registry.create("job-b", state="RUNNING", region=region, instance_id="i-b")
+    job_a, job_b = restarted.poll(
+        [registry.get("job-a"), registry.get("job-b")], registry, guard,
+    )
+    assert job_a.get("spot_notice") is None
+    assert job_b["spot_notice"]["instance_id"] == "i-b"
+    assert job_b["spot_notice"]["execution_epoch"] == job_b["execution_epoch"]
+    assert inbox.scan()["Items"] == []
+    assert sqs.receive_message(QueueUrl=url).get("Messages", []) == []
+
+    sqs.send_message(QueueUrl=url, MessageBody=body)
+    assert restarted.poll([job_b], registry, guard) == [job_b]
+    assert registry.get("job-b")["version"] == job_b["version"]
+
+
+def test_sqs_is_not_acknowledged_when_inbox_write_fails():
+    region = "us-east-1"
+    account = "000000000000"
+    sqs, inbox = Mock(), Mock()
+    sqs.receive_message.return_value = {"Messages": [{
+        "ReceiptHandle": "receipt",
+        "Body": json.dumps({
+            "source": "aws.ec2", "region": region, "account": account,
+            "detail-type": "EC2 Spot Instance Interruption Warning",
+            "time": utc_now().isoformat(),
+            "detail": {"instance-id": "i-b", "instance-action": "terminate"},
+        }),
+    }]}
+    inbox.put_item.side_effect = ClientError(
+        {"Error": {"Code": "ProvisionedThroughputExceededException"}}, "PutItem",
+    )
+    consumer = SpotNoticeQueues({region: (sqs, "local")}, account, inbox)
+    assert consumer.poll([], Mock(), Mock()) == []
+    assert consumer.failures == {region}
+    sqs.delete_message.assert_not_called()
 
 
 def exercise_delivery(endpoint):
@@ -95,6 +203,7 @@ def exercise_delivery(endpoint):
         BillingMode="PAY_PER_REQUEST",
     )
     table.wait_until_exists()
+    inbox = create_inbox(ddb, name + "-inbox")
     try:
         events.put_rule(Name=name, EventPattern=json.dumps({
             "source": ["aws.ec2"], "detail-type": list(EVENT_KINDS),
@@ -102,7 +211,7 @@ def exercise_delivery(endpoint):
         assert events.put_targets(Rule=name, Targets=[{"Id": "queue", "Arn": arn}])["FailedEntryCount"] == 0
         registry = DynamoRegistry(name, dynamodb_resource=ddb)
         registry.create("job", state="RUNNING", region="us-east-1", instance_id="i-1234")
-        consumer = SpotNoticeQueues({"us-east-1": (sqs, url)}, account)
+        consumer = SpotNoticeQueues({"us-east-1": (sqs, url)}, account, inbox)
         dispatch = Mock()
         guard = Mock()
         values = {
@@ -158,3 +267,4 @@ def exercise_delivery(endpoint):
         events.delete_rule(Name=name)
         sqs.delete_queue(QueueUrl=url)
         table.delete()
+        inbox.delete()

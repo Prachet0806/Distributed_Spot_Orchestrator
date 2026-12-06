@@ -12,6 +12,7 @@ import pytest
 
 from orchestrator.migration_coordinator import (
     MigrationCoordinator,
+    MigrationExecutionState,
     MigrationFailed,
     MigrationState,
 )
@@ -257,10 +258,9 @@ def test_target_transfer_replays_after_lost_commit_response(tmp_path):
 def test_emergency_parallel_work_keeps_lifecycle_on_coordinator_thread():
     barrier = threading.Barrier(2)
     coordinator = MigrationCoordinator(None, None, None, None, None, None)
-    coordinator._execution_state = SimpleNamespace(
+    coordinator._execution_state = MigrationExecutionState(
         plan=SimpleNamespace(migration_id="m1"),
         current_state=MigrationState.PRECHECKING,
-        state_entered_at=None,
     )
     coordinator._execute_checkpointing = lambda: barrier.wait(timeout=2)
     coordinator._execute_persisting = lambda: None
