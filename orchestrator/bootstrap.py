@@ -81,7 +81,9 @@ def _frontier(steps: list[dict[str, Any]]) -> dict[str, Any] | None:
     started = [
         s for s in pending if str(s.get("state", "")).upper() in ("RUNNING", "UNKNOWN")
     ]
-    candidates = started or pending
+    if not started:
+        return min(pending, key=_rank)
+    candidates = started
     # Furthest = max rank; ties keep document order (stable max).
     best, best_rank = None, -1
     for step in candidates:

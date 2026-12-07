@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 from boto3.dynamodb.conditions import Key
@@ -16,6 +17,9 @@ from orchestrator.interruption_ingestion import parse_flag_doc
 from orchestrator.metrics import get_metrics
 
 LOG = logging.getLogger(__name__)
+LONG_POLL_SECONDS = 20
+READ_TIMEOUT_SECONDS = 25
+ACK_TIMEOUT_SECONDS = 2
 EVENT_KINDS = {
     "EC2 Spot Instance Interruption Warning": "interruption",
     "EC2 Instance Rebalance Recommendation": "rebalance",
@@ -77,11 +81,18 @@ def select_notice(job, *documents, now=None):
 
 
 class SpotNoticeQueues:
-    def __init__(self, queues, account, inbox):
+    def __init__(self, queues, account, inbox, ack_clients=None):
         self.queues = queues
         self.account = account
         self.inbox = inbox
+        self.ack_clients = (
+            ack_clients if ack_clients is not None
+            else {region: client for region, (client, _) in queues.items()}
+        )
         self.failures = set()
+        self._executor = None
+        self._receives = {}
+        self._closed = False
         if queues and inbox is None:
             raise ValueError("Spot notice queues require a durable inbox")
 
@@ -94,13 +105,48 @@ class SpotNoticeQueues:
         return cls(
             {region: (session.client(
                 "sqs", region_name=region,
-                config=Config(connect_timeout=1, read_timeout=2, retries={"total_max_attempts": 1}),
+                config=Config(
+                    connect_timeout=1,
+                    read_timeout=READ_TIMEOUT_SECONDS,
+                    retries={"total_max_attempts": 1},
+                ),
             ), url)
              for region, url in urls.items()}, account,
             ledger.dynamodb.Table(ledger.table_name) if urls and ledger.dynamodb else None,
+            ack_clients={
+                region: session.client(
+                    "sqs", region_name=region,
+                    config=Config(
+                        connect_timeout=1, read_timeout=ACK_TIMEOUT_SECONDS,
+                        retries={"total_max_attempts": 1},
+                    ),
+                )
+                for region in urls
+            },
+        )
+
+    def start(self):
+        if self.queues and self._executor is None and not self._closed:
+            self._executor = ThreadPoolExecutor(
+                max_workers=len(self.queues), thread_name_prefix="spot-notice-receive",
+            )
+
+    def close(self):
+        self._closed = True
+        self._receives.clear()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def _receive(client, url, wait_seconds):
+        return client.receive_message(
+            QueueUrl=url, WaitTimeSeconds=wait_seconds, MaxNumberOfMessages=10,
+            MessageSystemAttributeNames=["SentTimestamp"],
         )
 
     def poll(self, jobs, registry, guard):
+        if self._closed:
+            return jobs
         owners = {
             (job["region"], job["instance_id"]): job
             for job in jobs
@@ -109,12 +155,22 @@ class SpotNoticeQueues:
         }
         self.failures.intersection_update(self.queues)
         for region, (client, url) in self.queues.items():
-            self.failures.discard(region)
             try:
-                response = client.receive_message(
-                    QueueUrl=url, WaitTimeSeconds=0, MaxNumberOfMessages=10,
-                    MessageSystemAttributeNames=["SentTimestamp"],
-                )
+                if self._executor is None:
+                    response = self._receive(client, url, 0)
+                else:
+                    pending = self._receives.get(region)
+                    if pending is None:
+                        guard()
+                        self._receives[region] = self._executor.submit(
+                            self._receive, client, url, LONG_POLL_SECONDS,
+                        )
+                        continue
+                    if not pending.done():
+                        continue
+                    del self._receives[region]
+                    response = pending.result()
+                self.failures.discard(region)
                 for message in response.get("Messages", []):
                     guard()
                     stamp = message.get("Attributes", {}).get("SentTimestamp")
@@ -124,7 +180,10 @@ class SpotNoticeQueues:
                             max(0.0, utc_now().timestamp() - int(stamp) / 1000),
                         )
                     self._persist(region, message)
-                    client.delete_message(QueueUrl=url, ReceiptHandle=message["ReceiptHandle"])
+                    guard()
+                    self.ack_clients[region].delete_message(
+                        QueueUrl=url, ReceiptHandle=message["ReceiptHandle"],
+                    )
             except (BotoCoreError, ClientError, RuntimeError):
                 self._report_failure(region)
         for key, job in owners.items():

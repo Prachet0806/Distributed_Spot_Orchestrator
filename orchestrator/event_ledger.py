@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from botocore.exceptions import ClientError
 from enum import Enum
+from threading import RLock
 
 logger = logging.getLogger(__name__)
 EVENT_RETENTION = timedelta(days=14)
@@ -31,6 +32,7 @@ class EventLedger:
         self.table_name = table_name or "spot_arbitrage_event_ledger"
         self.dynamodb = dynamodb_resource
         self._local_cache: dict[str, dict[str, EventLedgerEntry]] = {}
+        self._lock = RLock()
 
     def record(self, event_id: str, consumer_id: str) -> bool:
         if self.dynamodb:
@@ -53,7 +55,7 @@ class EventLedger:
                 if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
                     return False
                 raise
-        else:
+        with self._lock:
             if event_id not in self._local_cache:
                 self._local_cache[event_id] = {}
             if consumer_id in self._local_cache[event_id]:
@@ -135,14 +137,31 @@ class EventLedger:
         recorded = self.record(event_id, consumer_id)
         if recorded:
             return True
-        try:
-            if self.dynamodb is not None:
-                resp = self.dynamodb.Table(self.table_name).get_item(
-                    Key={"event_id": event_id, "consumer_id": consumer_id},
-                    ConsistentRead=True,
+        if self.dynamodb is not None:
+            table = self.dynamodb.Table(self.table_name)
+            key = {"event_id": event_id, "consumer_id": consumer_id}
+            entry = table.get_item(Key=key, ConsistentRead=True).get("Item") or {}
+            if entry.get("status") != "FAILED":
+                return False
+            try:
+                table.update_item(
+                    Key=key,
+                    UpdateExpression="SET #status = :pending",
+                    ConditionExpression="#status = :failed AND attempt_count = :attempt",
+                    ExpressionAttributeNames={"#status": "status"},
+                    ExpressionAttributeValues={
+                        ":failed": "FAILED", ":pending": "PENDING",
+                        ":attempt": entry["attempt_count"],
+                    },
                 )
-                return (resp.get("Item") or {}).get("status") == "FAILED"
+                return True
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                    return False
+                raise
+        with self._lock:
             entry = self._local_cache.get(event_id, {}).get(consumer_id)
-            return entry is not None and entry.status == ProcessingStatus.FAILED
-        except Exception:
-            return False
+            if entry is None or entry.status != ProcessingStatus.FAILED:
+                return False
+            entry.status = ProcessingStatus.PENDING
+            return True

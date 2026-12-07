@@ -83,4 +83,4 @@ do not report those earlier batches as passed. Final fixed-run batches are
 `criu42-fixed-20261125` and `criu42-final-extra-20261125`.
 
 See the [MVP roadmap](mvp-and-product-roadmap.md) for remaining acceptance work.
-**Live AWS testing is M5, the final MVP step, and remains NOT_RUN.**
+**Live AWS testing is CP6/M5, the final MVP step, and remains NOT_RUN.**

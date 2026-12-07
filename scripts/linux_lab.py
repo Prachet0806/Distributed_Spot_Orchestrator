@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -50,14 +51,9 @@ def wait_completion(path, timeout):
 
 def eventbridge_interruption(endpoint, registry):
     """Publish a synthetic native notice and consume it with IMDS reads disabled."""
-    from types import SimpleNamespace
     import boto3
     from common_time import utc_now
-    from orchestrator import interruption_ingestion
     from orchestrator.control_plane_lease import ControlPlaneLease
-    from orchestrator.event_dispatcher import EventDispatcher
-    from orchestrator.main import _job_regime
-    from orchestrator.policy_engine import MigrationRegime
     from orchestrator.spot_notices import SpotNoticeQueues
 
     region = "us-east-1"
@@ -72,9 +68,6 @@ def eventbridge_interruption(endpoint, registry):
     kind = "EC2 Spot Instance Interruption Warning"
     lease = ControlPlaneLease()
     assert lease.acquire()
-
-    def deny_worker_poll(*args, **kwargs):
-        raise AssertionError("interruption detection attempted worker SSH")
 
     try:
         arn = sqs.get_queue_attributes(
@@ -94,30 +87,57 @@ def eventbridge_interruption(endpoint, registry):
             }),
         }])
         assert sent["FailedEntryCount"] == 0, sent
-        queues = SpotNoticeQueues({region: (sqs, url)}, account)
+        dynamodb = session.resource("dynamodb", endpoint_url=endpoint)
+        inbox = dynamodb.create_table(
+            TableName=name, BillingMode="PAY_PER_REQUEST",
+            KeySchema=[
+                {"AttributeName": "event_id", "KeyType": "HASH"},
+                {"AttributeName": "consumer_id", "KeyType": "RANGE"},
+            ],
+            AttributeDefinitions=[
+                {"AttributeName": field, "AttributeType": "S"}
+                for field in ("event_id", "consumer_id")
+            ],
+        )
+        queues = SpotNoticeQueues({region: (sqs, url)}, account, inbox)
         until = time.monotonic() + 5
         while not job.get("spot_notice") and time.monotonic() < until:
             [job] = queues.poll([job], registry, lease.assert_fresh)
             if not job.get("spot_notice"):
                 time.sleep(0.1)
         assert job.get("spot_notice"), "EventBridge warning did not reach the registry"
-        context = SimpleNamespace(values={
-            "args": SimpleNamespace(migrate=True, check_spot_flag=False),
-            "_ingestion": interruption_ingestion, "_transport_for": deny_worker_poll,
-            "_cpr_lease": lease, "_seen_interruptions": set(),
-            "event_dispatcher": EventDispatcher(), "registry": registry,
-            "cfg": {"dynamodb_region": region}, "load_v2_baseline": lambda: {},
-            "log": logging.getLogger(__name__),
-        })
-        _, regime, event = _job_regime(job, region, context)
-        assert regime == MigrationRegime.EMERGENCY
-        assert event.payload["flag_source"] == "eventbridge"
-        return event, sent["Entries"][0]["EventId"]
+        return dispatch_event(registry, job, lease), sent["Entries"][0]["EventId"]
     finally:
         lease.release()
         events.remove_targets(Rule=name, Ids=["sqs"])
         events.delete_rule(Name=name)
         sqs.delete_queue(QueueUrl=url)
+        if "inbox" in locals():
+            inbox.delete()
+
+
+def dispatch_event(registry, job, lease):
+    from types import SimpleNamespace
+    from orchestrator import interruption_ingestion
+    from orchestrator.event_dispatcher import EventDispatcher
+    from orchestrator.main import _job_regime
+    from orchestrator.policy_engine import MigrationRegime
+
+    def deny_worker_poll(*args, **kwargs):
+        raise AssertionError("interruption detection attempted worker SSH")
+
+    context = SimpleNamespace(values={
+        "args": SimpleNamespace(migrate=True, check_spot_flag=False),
+        "_ingestion": interruption_ingestion, "_transport_for": deny_worker_poll,
+        "_cpr_lease": lease, "_seen_interruptions": set(),
+        "event_dispatcher": EventDispatcher(), "registry": registry,
+        "cfg": {"dynamodb_region": job["region"]}, "load_v2_baseline": lambda: {},
+        "log": logging.getLogger(__name__),
+    })
+    _, regime, event = _job_regime(job, job["region"], context)
+    if regime != MigrationRegime.EMERGENCY or event.payload["flag_source"] != "eventbridge":
+        raise RuntimeError("native dispatch did not receive an EventBridge interruption")
+    return event
 
 
 LAB_TIMING_PROFILE = "native-linux-prestarted-workers/v2"
@@ -175,9 +195,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", default="lab-results")
     parser.add_argument("--ticks", type=int, default=500)
+    parser.add_argument("--work-per-tick", type=int, default=10)
+    parser.add_argument("--resident-mib", type=int, default=0)
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument("--cli", action="store_true")
     parser.add_argument("--eventbridge-interruption", action="store_true")
+    parser.add_argument("--dispatch-instance", help=argparse.SUPPRESS)
+    parser.add_argument("--artifact-root", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--emergency-timing-evidence", type=Path)
     parser.add_argument(
         "--default-safety-margin", action="store_true",
@@ -206,6 +230,8 @@ def main():
         ],
     )
     args = parser.parse_args()
+    if args.dispatch_instance and (not args.hardened or args.eventbridge_interruption):
+        parser.error("native dispatch requires hardened workers and one notice source")
     if args.default_safety_margin and not args.eventbridge_interruption:
         parser.error("--default-safety-margin requires --eventbridge-interruption")
     if args.emergency_timing_evidence and not args.eventbridge_interruption:
@@ -224,6 +250,9 @@ def main():
         parser.error(
             "--ticks must be at least 200 to allow migration before completion"
         )
+    if not 1 <= args.work_per_tick <= 250_000 or not 0 <= args.resident_mib <= 128:
+        parser.error("work per tick must be 1–250000 and resident MiB 0–128")
+    workload_wait = args.ticks * (0.02 + args.work_per_tick / 2_000_000)
     if sys.platform != "linux" or os.geteuid() != 0:
         raise SystemExit("real Linux lab requires Linux root")
     run(["criu", "check"], timeout=60)
@@ -277,6 +306,10 @@ def main():
         "timing_run_id": uuid4().hex,
         "timing_backend_id": os.environ.get("SPOT_LAB_BACKEND_ID") if args.cli else None,
         "timing_controller_sha256": controller_digest,
+        "workload_profile": {
+            "ticks": args.ticks, "work_per_tick": args.work_per_tick,
+            "resident_mib": args.resident_mib, "sleep_per_tick": 0.02,
+        },
         "guest_resources": {
             "cpus": len(os.sched_getaffinity(0)),
             "memory_mib": os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 ** 2),
@@ -291,11 +324,22 @@ def main():
         lab = Path(temp)
         lab.chmod(0o755)
         script = lab / "workload.py"
+        memory_setup = ""
+        memory_check = ""
+        if args.resident_mib:
+            memory_setup = (
+                "import hashlib, random\n"
+                f"resident = random.Random(4135).randbytes({args.resident_mib} * 1024**2)\n"
+                "resident_digest = hashlib.sha256(resident).hexdigest()\n"
+            )
+            memory_check = "assert hashlib.sha256(resident).hexdigest() == resident_digest\n"
         script.write_text(
             "import json\nfrom worker.jobs.fixture import run\n"
-            f"result = run(total_ticks={args.ticks}, persist_every=1, work_per_tick=10, "
+            + memory_setup
+            + f"result = run(total_ticks={args.ticks}, persist_every=1, work_per_tick={args.work_per_tick}, "
             "sleep_per_tick=.02, progress_path='/opt/job_workspace/progress.json')\n"
-            "print('RESULT=' + json.dumps(result, sort_keys=True), flush=True)\n"
+            + memory_check
+            + "print('RESULT=' + json.dumps(result, sort_keys=True), flush=True)\n"
         )
         if args.exhaust_restored:
             if not args.hardened:
@@ -493,8 +537,10 @@ def main():
                 services.cli(
                     "recover", "--name", "fixture", "--action", "fail", success=False
                 )
-            source_instance = "i-00000000000000001" if args.eventbridge_interruption else "source"
-            source_region = "us-east-1" if args.eventbridge_interruption else "source"
+            source_instance = args.dispatch_instance or (
+                "i-00000000000000001" if args.eventbridge_interruption else "source"
+            )
+            source_region = "us-east-1" if args.eventbridge_interruption or args.dispatch_instance else "source"
             specification = {
                 "operation_id": "launch-local",
                 "job_id": "fixture",
@@ -511,6 +557,7 @@ def main():
             spec.write_text(json.dumps(specification))
             source.send_file(spec, "/opt/job_workspace/launch.json")
             workload_started = time.monotonic()
+            workload_started_utc = datetime.now(timezone.utc)
             result = source.run_command(
                 "cd /opt/job_workspace && "
                 + ("" if args.hardened else "WORKER_PROVIDER=local ")
@@ -560,9 +607,13 @@ def main():
                 )
 
             assert_boundary("source", identity["pid"])
+            if args.dispatch_instance:
+                # The dispatch harness injects notices only after all ten
+                # isolated workers have launched and passed their boundary checks.
+                (output / "ready").touch()
             if args.baseline:
                 completion_path = lab / "source/workspace/completion.json"
-                completion = wait_completion(completion_path, args.ticks * 0.02 + 60)
+                completion = wait_completion(completion_path, workload_wait + 60)
                 assert completion["state"] == "COMPLETED"
                 workload_log = (lab / "source/workspace/workload.log").read_text()
                 results = [
@@ -573,7 +624,10 @@ def main():
                 assert len(results) == 1
                 evidence.update(
                     outcome="BASELINE_COMPLETED",
-                    completion_seconds=time.monotonic() - workload_started,
+                    completion_seconds=(
+                        datetime.fromisoformat(completion["observed_at"]) - workload_started_utc
+                    ).total_seconds(),
+                    completion_observed_seconds=time.monotonic() - workload_started,
                     final_result=results[0],
                 )
                 return
@@ -611,7 +665,9 @@ def main():
                 if services
                 else OperationStore(),
             )
-            storage = S3Manager("lab", s3_client=LocalArtifactClient(lab / "objects"))
+            storage = S3Manager(
+                "lab", s3_client=LocalArtifactClient(args.artifact_root or lab / "objects")
+            )
             checkpoint = CheckpointManager(
                 storage=storage,
                 checkpoint_store=checkpoints,
@@ -740,8 +796,7 @@ def main():
             regime = MigrationRegime.ARBITRAGE
             feasibility = absolute_deadline = None
             planner = MigrationPlanner()
-            if args.eventbridge_interruption:
-                from datetime import datetime
+            if args.eventbridge_interruption or args.dispatch_instance:
                 from orchestrator.deadlines import remaining_budget_seconds
                 from orchestrator.recovery_feasibility import (
                     FeasibilityStatus, PlanStepDuration, RecoveryFeasibility,
@@ -756,9 +811,26 @@ def main():
                     phase_estimates, timing_samples = measured_phase_durations(
                         args.emergency_timing_evidence, evidence,
                     )
-                event, provider_event_id = eventbridge_interruption(
-                    os.environ["SPOT_TEST_ENDPOINT"], registry
-                )
+                if args.dispatch_instance:
+                    from orchestrator.control_plane_lease import ControlPlaneLease
+
+                    receipt = wait_completion(output / "notice.json", 180)
+                    job = registry.get("fixture")
+                    job = registry.transition(
+                        "fixture", "RUNNING", expected_version=job["version"],
+                        expected_epoch=job["execution_epoch"], spot_notice=receipt["notice"],
+                    )
+                    lease = ControlPlaneLease()
+                    assert lease.acquire()
+                    try:
+                        event = dispatch_event(registry, job, lease)
+                    finally:
+                        lease.release()
+                    provider_event_id = receipt["event_id"]
+                else:
+                    event, provider_event_id = eventbridge_interruption(
+                        os.environ["SPOT_TEST_ENDPOINT"], registry
+                    )
                 regime = MigrationRegime.EMERGENCY
                 absolute_deadline = datetime.fromisoformat(event.payload["absolute_deadline"])
                 budget = remaining_budget_seconds(absolute_deadline)
@@ -809,7 +881,7 @@ def main():
                 source_identity=registry.get("fixture"),
             )
             _admit_plan_to_store(plans, plan)
-            if args.eventbridge_interruption:
+            if args.eventbridge_interruption or args.dispatch_instance:
                 assert plan.absolute_deadline == absolute_deadline
                 evidence["interruption"]["plan_id"] = plan.plan_id
 
@@ -859,6 +931,8 @@ def main():
                 rollback_source=worker.resume_source,
             )
             start = time.monotonic()
+            if args.dispatch_instance:
+                evidence["dispatch_effect_started_monotonic"] = start
             if args.recover:
                 from orchestrator.migration_coordinator import MigrationFailed
 
@@ -871,6 +945,8 @@ def main():
                     coordinator.activation_handler = interrupt_boundary
             outcome = coordinator.execute_plan(plan)
             execution_elapsed = time.monotonic() - start
+            if args.dispatch_instance:
+                evidence["dispatch_effect_finished_monotonic"] = time.monotonic()
             evidence["phase_seconds"] = outcome.phase_seconds
             _mark_plan_outcome(
                 plans,
@@ -1008,6 +1084,7 @@ def main():
                 target_progress_before=before,
                 target_progress_after=after,
                 checkpoint_bytes=checkpoints.get(outcome.checkpoint_id)["size_bytes"],
+                checkpoint_id=outcome.checkpoint_id,
                 audit_events=[
                     r.get("event_type", r.get("event"))
                     for r in audit.list_by_job("fixture")
@@ -1019,8 +1096,11 @@ def main():
             # Complete the real restored process and compare its deterministic
             # output with an uninterrupted run of exactly the same work.
             completion_path = lab / completed_host / "workspace/completion.json"
-            completion = wait_completion(completion_path, args.ticks * 0.02 + 30)
-            evidence["completion_seconds"] = time.monotonic() - workload_started
+            completion = wait_completion(completion_path, workload_wait + 30)
+            evidence["completion_seconds"] = (
+                datetime.fromisoformat(completion["observed_at"]) - workload_started_utc
+            ).total_seconds()
+            evidence["completion_observed_seconds"] = time.monotonic() - workload_started
             if args.exhaust_restored:
                 assert (
                     completion["state"] == "FAILED"
@@ -1043,7 +1123,7 @@ def main():
             from worker.jobs.fixture import run as fixture
 
             baseline = fixture(
-                total_ticks=args.ticks, work_per_tick=10, sleep_per_tick=0
+                total_ticks=args.ticks, work_per_tick=args.work_per_tick, sleep_per_tick=0
             )
             workload_log = (lab / completed_host / "workspace/workload.log").read_text()
             results = [

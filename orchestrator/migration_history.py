@@ -1,7 +1,7 @@
 from common_time import utc_now
 import logging
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import Enum
 from typing import Any
@@ -89,15 +89,9 @@ class MigrationHistory:
                 "confidence": policy_decision.confidence,
             },
             cost_analysis={
-                "expected_total_cost": cost_analysis.cost_breakdown.expected_total_cost
-                if cost_analysis
-                else None,
-                "expected_savings": cost_analysis.cost_breakdown.expected_savings
-                if cost_analysis
-                else None,
-                "completion_time_delta": cost_analysis.cost_breakdown.completion_time_delta_seconds
-                if cost_analysis
-                else None,
+                **asdict(cost_analysis.cost_breakdown),
+                "completion_time_delta": cost_analysis.cost_breakdown.completion_time_delta_seconds,
+                "input_evidence": deepcopy(cost_analysis.input_evidence),
             }
             if cost_analysis
             else {},
@@ -118,9 +112,13 @@ class MigrationHistory:
             risk_model_version="",
             policy_config_version="",
         )
-        self._records.append(record)
+        if getattr(plan, "input_snapshot_versions", {}).get("s16_event_id"):
+            # The successor owns the attempt's outcome and its own economics.
+            # The predecessor remains in the immutable Plan Store and journal.
+            self._records = [prior for prior in self._records if prior.migration_id != plan.migration_id]
         if self.storage:
             self.storage.save(record)
+        self._records.append(record)
         return record.migration_id
 
     def record_step(

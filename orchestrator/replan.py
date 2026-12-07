@@ -17,16 +17,13 @@ Authority boundaries (Protocols §25):
   map. Durable cross-restart budget (plan-chain walk) rides the Plan
   Store wiring (Track B1); this map covers single-process duplicates.
 
-S16 note: `preempt_with_emergency()` builds the emergency successor for
-an in-flight pre-fence arbitrage plan. Marking the old plan SUPERSEDED
-is the caller's job — `Coordinator.supersede_and_replan()` for live
-executions, plan-store/registry transitions for stored plans (Sprint 4).
-The main-loop pre-emption trigger additionally needs plan persistence
-(Track B1: plans are not yet admitted to the Plan Store in `main.py`).
+S16 successors use a deterministic plan identity after the coordinator
+records safe pre-fence cleanup and restores the original source.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime
 from typing import Any
@@ -99,6 +96,7 @@ def preempt_with_emergency(
     absolute_deadline: datetime | None = None,
     target_pool_id: str | None = None,
     fencing_confirmed: bool = False,
+    event_id: str | None = None,
 ) -> MigrationPlan:
     """Build the S16 emergency successor for an in-flight arbitrage plan.
 
@@ -114,6 +112,8 @@ def preempt_with_emergency(
         )
     if old_plan.regime == MigrationRegime.EMERGENCY:
         raise ValueError("old plan is already EMERGENCY: nothing to pre-empt")
+    if event_id and (old_plan.regime != MigrationRegime.ARBITRAGE or absolute_deadline is None):
+        raise ValueError("S16 requires an arbitrage predecessor and the original notice deadline")
     overrides: dict[str, Any] = {
         "regime": MigrationRegime.EMERGENCY,
     }
@@ -123,10 +123,22 @@ def preempt_with_emergency(
         overrides["recovery_feasibility"] = recovery_feasibility
     if target_pool_id is not None:
         overrides["target_pool_id"] = target_pool_id
-    return planner.create_successor_plan(
+    if event_id:
+        overrides.update(
+            plan_id=s16_successor_id(old_plan.plan_id), checkpoint_id=None,
+        )
+    successor = planner.create_successor_plan(
         old_plan,
         "emergency-preempts",
         workload_estimate=workload_estimate,
         policy_decision=policy_decision or old_plan.policy_decision,
         **overrides,
     )
+    if event_id:
+        successor.input_snapshot_versions["s16_event_id"] = event_id
+        successor.plan_hash = planner.compute_hash(successor)
+    return successor
+
+
+def s16_successor_id(predecessor_id):
+    return "plan-s16-" + hashlib.sha256(predecessor_id.encode()).hexdigest()[:24]

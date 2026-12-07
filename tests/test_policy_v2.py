@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+import pytest
+
 from orchestrator.candidate_compatibility import (
     CompatibilityAssessment,
     CompatibilityDimensionResult,
@@ -18,7 +20,7 @@ from orchestrator.candidate_readiness import (
     ReadinessStatus,
     StorageReadiness,
 )
-from orchestrator.cost_risk_evaluator import CostRiskEvaluator
+from orchestrator.cost_risk_evaluator import CostRiskEvaluator, checkpoint_pricing
 from orchestrator.models_v2 import RecoveryDecisionKind
 from orchestrator.policy_engine import (
     ArbitragePolicy,
@@ -105,6 +107,42 @@ def _analyses(savings=5.0, total=5.0, delta=60.0, pool="pool-a", conf=0.9):
     cand.target_pool_id = pool
     cand.confidence = conf
     return stay, [cand]
+
+
+def test_missing_transfer_quote_is_distinct_from_an_explicit_zero_rate():
+    config = {
+        "source": "fixture",
+        "bucket_region": "hub",
+        "upload_usd_per_gb": {"worker-a": 0.02},
+        "download_usd_per_gb": {"worker-b": 0.0},
+        "retention_seconds": 86400,
+        "storage_usd_per_gb_month": 0.023,
+    }
+    assert checkpoint_pricing(config, "worker-a", "other") is None
+    inputs, evidence = checkpoint_pricing(config, "worker-a", "worker-b")
+    assert inputs["upload_transfer_cost_per_gb"] == 0.02
+    assert inputs["download_transfer_cost_per_gb"] == 0.0
+    assert evidence["source"] == "fixture"
+
+
+def test_checkpoint_retention_and_recovery_cost_change_migration_economics():
+    evaluator = CostRiskEvaluator()
+    estimate = _est(7200)
+    base = dict(
+        checkpoint_size_bytes=1024**3, upload_transfer_cost_per_gb=0.02,
+        download_transfer_cost_per_gb=0.01, storage_cost_per_gb_month=0.03,
+    )
+    inexpensive = evaluator.evaluate_candidate(
+        0.1, 0.01, estimate, 0.05, storage_duration_seconds=86400, **base,
+    ).cost_breakdown
+    expensive = evaluator.evaluate_candidate(
+        0.1, 0.01, estimate, 0.05, storage_duration_seconds=30 * 86400,
+        restore_cost=0.2, **base,
+    ).cost_breakdown
+    assert inexpensive.checkpoint_transfer_cost == pytest.approx(0.03)
+    assert inexpensive.checkpoint_storage_cost == pytest.approx(0.001)
+    assert expensive.checkpoint_storage_cost == pytest.approx(0.03)
+    assert inexpensive.expected_savings > 0 > expensive.expected_savings
 
 
 def test_arbitrage_migrate_when_economic_and_hysteresis_met():

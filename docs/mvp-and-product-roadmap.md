@@ -1,6 +1,6 @@
 # MVP and product delivery roadmap
 
-Updated 2026-12-01. This is the delivery plan following the F01–F26 audit.
+Updated 2026-12-05. This is the delivery plan following the F01–F26 audit.
 It supersedes older sprint completion claims when they disagree with the
 evidence recorded here. A local test pass is implementation evidence; it is
 not a successful CRIU migration, AWS qualification, or a demonstrated saving.
@@ -16,9 +16,9 @@ are the current progress baseline and remaining-effort estimate. They supersede
 older historical percentages and estimates; AWS remains the final checkpoint.
 
 **Not ready to release as an MVP.** All 24 audited P1/P2 findings have
-implementation changes. The F07 restore defects are fixed. Native offline qualification
-now passes for the declared fixture/runtime pair; deployed AMI qualification
-remains in final AWS acceptance. See [local runtime evidence](local-runtime-qualification.md).
+implementation changes. The F07 restore defects are fixed. Native offline
+qualification passes for the declared fixture/runtime pair; deployed AMI
+qualification remains in final AWS acceptance. See [current native evidence](cp1-cp3-local-acceptance.md).
 Live AWS deployment/testing remains the final acceptance step, M5.
 
 Implementation fixes do not establish cloud qualification; release status is
@@ -49,6 +49,11 @@ passed locally; CP4 performance/endurance and CP5 release freeze remain before
 CP6/M5 live AWS acceptance. That tracker is the sole source for current
 completion and remaining-effort estimates.
 
+### Local interruption evidence
+
+The latest local interruption and performance results, including evidence
+boundaries, are maintained in the [CP4 checkpoint record](mvp-completion-checkpoints.md#cp4-rerun-with-measured-phases-and-ssh-reuse-2026-12-05).
+
 ### M5 live AWS acceptance matrix
 
 Before starting, record account ID, controller home region, two worker regions,
@@ -64,8 +69,9 @@ time-bounded teardown independently.
 | Runtime and pool canaries | Actual AMI matches the manifest, kernel/Python/CRIU and approved scripts; canary uses the target subnet/profile/type; encrypted S3 put/get/delete-version succeeds; expired evidence blocks a new allocation; capacity score is treated as uncertain evidence, never a guarantee |
 | Basic lifecycle | Real `spotctl run`, live progress, completion, stdout hash verification, failure receipt and cancellation; rejected script/GPU/storage contracts create no worker; short jobs cannot get stuck waiting for a heartbeat |
 | Arbitrage | A deliberately profitable scenario selects the canonical pool, includes target risk and all phase overhead, migrates successfully, produces equivalent output, records the chosen economics and retires the source |
-| Same-region interruption | Real AWS interruption exercise where available plus a separately labelled controlled notice-injection drill; both preserve the original deadline; completed output or verified rollback/quarantine matches the declared policy |
-| Cross-region ownership | Target worker queries the lease in the controller's home region; epoch advances exactly once; source remains fenced; target progress advances; cross-region S3/KMS/IAM paths work under the deployed roles |
+| Spot interruption delivery | Exercise a real EC2 Spot interruption where available and label controlled injections separately. Verify rules, queue policies, consumer IAM, and retry and dead-letter handling in enabled worker regions. Exercise EventBridge with IMDS polling disabled, independent IMDS delivery, rebalance handling, and delayed or duplicate notices. Confirm one recovery and preservation of the original deadline. |
+| Emergency timing and outcome | Measure delivery, EC2 provisioning, checkpoint, transfer, restore, and fencing across supported same-region and cross-region paths. Validate the production safety margin against the measured budget. Confirm safe refusal or recovery when the budget is insufficient. For a successful migration, verify source process death and instance retirement, a single epoch increment, and matching target output. |
+| Cross-region ownership | Target worker queries the lease in the controller's home region; epoch advances exactly once; source remains fenced; target progress advances; cross-region S3/KMS/IAM paths work under the deployed roles. Exercise controller takeover under the declared clock-skew bound and verify that stale generations cannot mutate state or activate a worker. |
 | Concurrency | One long migration and another job's interruption overlap; dispatch latency meets M3 limits; same job is never executed by two coordinators; pre-fence arbitrage can yield safely; pool reservations return after verified rollback |
 | Controller and response loss | Restart controller before/after every external effect; dropped provisioning, dump, persistence, transfer, restore, fence and activation responses resolve or quarantine; operator recovery uses receipts and fresh validation; no blind duplicate execution |
 | Completion and cleanup failures | Deny a result upload, termination, or retention delete, then restore access; terminal data is published before worker retirement; cleanup resumes; stale results cannot retire a newer execution; all S3 checkpoint versions covered by retention are reclaimed |

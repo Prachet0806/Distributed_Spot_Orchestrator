@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 def _collect_dump(transport, job_id, checkpoint_id, images_dir, started):
     local_root = Path(tempfile.mkdtemp(prefix="checkpoint-images-"))
     local = local_root / "images"
+    fetch_started = time.monotonic()
     try:
         transport.fetch_directory(images_dir, str(local))
     except BaseException:
@@ -29,6 +30,7 @@ def _collect_dump(transport, job_id, checkpoint_id, images_dir, started):
         # local_root is exactly the directory allocated above, never a caller path.
         shutil.rmtree(local_root)
         raise
+    fetched = time.monotonic()
     import hashlib
 
     digest = hashlib.sha256()
@@ -40,6 +42,15 @@ def _collect_dump(transport, job_id, checkpoint_id, images_dir, started):
                 for data in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(data)
                     size += len(data)
+    logger.info(
+        "Checkpoint %s collected %d bytes: worker command %.3fs, SFTP %.3fs, "
+        "local checksum %.3fs",
+        checkpoint_id,
+        size,
+        fetch_started - started,
+        fetched - fetch_started,
+        time.monotonic() - fetched,
+    )
     return CheckpointResult(
         checkpoint_id=checkpoint_id,
         size_bytes=size,

@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 
@@ -44,6 +45,7 @@ class CostAnalysis:
     evaluated_at: datetime
     estimator_version: str
     risk_model_version: str
+    input_evidence: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -54,6 +56,31 @@ class RecoveryCostAnalysis:
     assumptions: list[str]
     confidence: float
     evaluated_at: datetime
+
+
+def checkpoint_pricing(config, source_region, target_region):
+    """Return explicit prices for both legs through the configured checkpoint bucket."""
+    if not isinstance(config, dict):
+        return None
+    source = config.get("source")
+    bucket_region = config.get("bucket_region")
+    upload = config.get("upload_usd_per_gb")
+    download = config.get("download_usd_per_gb")
+    if not all(isinstance(value, str) and value for value in (source, bucket_region)):
+        return None
+    if not isinstance(upload, dict) or not isinstance(download, dict):
+        return None
+    inputs = {
+        "upload_transfer_cost_per_gb": upload.get(source_region),
+        "download_transfer_cost_per_gb": download.get(target_region),
+        "storage_duration_seconds": config.get("retention_seconds"),
+        "storage_cost_per_gb_month": config.get("storage_usd_per_gb_month"),
+    }
+    if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+           for value in inputs.values()) or inputs["storage_duration_seconds"] == 0:
+        return None
+    evidence = {**inputs, "source": source, "bucket_region": bucket_region}
+    return inputs, evidence
 
 
 class CostRiskEvaluator:
@@ -134,6 +161,7 @@ class CostRiskEvaluator:
         upload_transfer_cost_per_gb: float | None = None,
         download_transfer_cost_per_gb: float | None = None,
         storage_duration_seconds: float | None = None,
+        storage_cost_per_gb_month: float | None = None,
     ) -> CostAnalysis:
         remaining_hours = (
             workload_estimate.remaining_runtime_seconds / 3600
@@ -146,7 +174,11 @@ class CostRiskEvaluator:
 
         checkpoint_size_gb = (checkpoint_size_bytes or 0) / (1024**3)
         storage_months = max(storage_duration_seconds or 0.0, 0.0) / (30 * 24 * 3600)
-        storage_cost = checkpoint_size_gb * self.storage_cost_per_gb_month * storage_months
+        storage_rate = (
+            self.storage_cost_per_gb_month
+            if storage_cost_per_gb_month is None else storage_cost_per_gb_month
+        )
+        storage_cost = checkpoint_size_gb * storage_rate * storage_months
         upload_rate = self.transfer_cost_per_gb if upload_transfer_cost_per_gb is None else upload_transfer_cost_per_gb
         download_rate = self.transfer_cost_per_gb if download_transfer_cost_per_gb is None else download_transfer_cost_per_gb
         transfer_cost = checkpoint_size_gb * (upload_rate + download_rate)

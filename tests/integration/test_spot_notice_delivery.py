@@ -5,6 +5,7 @@ import os
 import time
 import uuid
 from datetime import timedelta
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -18,7 +19,7 @@ from orchestrator import interruption_ingestion
 from orchestrator.event_ledger import EventLedger
 from orchestrator.main import _job_regime
 from orchestrator.policy_engine import MigrationRegime
-from orchestrator.spot_notices import EVENT_KINDS, SpotNoticeQueues, select_notice
+from orchestrator.spot_notices import EVENT_KINDS, LONG_POLL_SECONDS, SpotNoticeQueues, select_notice
 from storage.dynamo_registry import DynamoRegistry
 
 
@@ -79,6 +80,56 @@ def test_queue_outage_does_not_discard_worker_notice():
     client.delete_message.assert_not_called()
 
 
+def test_long_poll_receives_concurrently_and_close_discards_outstanding_receives():
+    release = Event()
+    started = {region: Event() for region in ("us-east-1", "us-west-2")}
+    clients = {region: Mock() for region in started}
+
+    def receive(region, **kwargs):
+        assert kwargs["WaitTimeSeconds"] == LONG_POLL_SECONDS
+        started[region].set()
+        assert release.wait(5)
+        return {"Messages": [{"ReceiptHandle": "receipt", "Body": "{}"}]}
+
+    for region, client in clients.items():
+        client.receive_message.side_effect = lambda region=region, **kw: receive(region, **kw)
+    inbox, registry, guard = Mock(), Mock(), Mock()
+    queue = SpotNoticeQueues({r: (c, r) for r, c in clients.items()}, "account", inbox)
+    queue.start()
+    try:
+        assert queue.poll([], registry, guard) == []
+        assert all(event.wait(2) for event in started.values())
+        assert queue.poll([], registry, guard) == []
+        receives = list(queue._receives.values())
+        queue.close()
+    finally:
+        release.set()
+        queue.close()
+    for pending in receives:
+        pending.result(timeout=2)
+    assert queue.poll([], registry, guard) == []
+    inbox.put_item.assert_not_called()
+    for client in clients.values():
+        client.delete_message.assert_not_called()
+
+
+def test_lease_loss_during_long_poll_leaves_receipt_for_redelivery():
+    client, inbox, registry, guard = Mock(), Mock(), Mock(), Mock()
+    client.receive_message.return_value = {"Messages": [{"ReceiptHandle": "receipt", "Body": "{}"}]}
+    queue = SpotNoticeQueues({"us-east-1": (client, "local")}, "account", inbox)
+    queue.start()
+    try:
+        queue.poll([], registry, guard)
+        queue._receives["us-east-1"].result(timeout=2)
+        guard.side_effect = RuntimeError("lease expired")
+        assert queue.poll([], registry, guard) == []
+        assert queue.failures == {"us-east-1"}
+        inbox.put_item.assert_not_called()
+        client.delete_message.assert_not_called()
+    finally:
+        queue.close()
+
+
 def create_inbox(ddb, name):
     table = ddb.create_table(
         TableName=name,
@@ -96,11 +147,12 @@ def create_inbox(ddb, name):
     return table
 
 
-@pytest.mark.parametrize("delayed_registration", [False, True])
+@pytest.mark.parametrize("scenario", ["pending", "delayed", "cleanup-interrupted", "visibility-expired"])
 @mock_aws
 def test_shared_queue_survives_single_job_poll_and_consumer_restart(
-    monkeypatch, delayed_registration,
+    monkeypatch, scenario,
 ):
+    delayed_registration = scenario == "delayed"
     region = "us-east-1"
     session = boto3.Session(
         region_name=region, aws_access_key_id="test", aws_secret_access_key="test",
@@ -124,6 +176,8 @@ def test_shared_queue_survives_single_job_poll_and_consumer_restart(
     monkeypatch.setenv("SPOT_EVENT_QUEUE_URLS", json.dumps({region: url}))
     monkeypatch.setenv("SPOT_EVENT_ACCOUNT_ID", account)
     consumer = SpotNoticeQueues.from_environment(session, ledger)
+    assert consumer.queues[region][0].meta.config.read_timeout > LONG_POLL_SECONDS
+    assert consumer.ack_clients[region].meta.config.read_timeout < LONG_POLL_SECONDS
     guard = Mock()
     event = {
         "id": "event-b", "source": "aws.ec2", "region": region, "account": account,
@@ -134,9 +188,17 @@ def test_shared_queue_survives_single_job_poll_and_consumer_restart(
     body = json.dumps(event)
     sqs.send_message(QueueUrl=url, MessageBody=body)
 
-    [job_a] = consumer.poll([registry.get("job-a")], registry, guard)
+    if scenario == "visibility-expired":
+        with monkeypatch.context() as patch:
+            patch.setattr(consumer.ack_clients[region], "delete_message", Mock(
+                side_effect=EndpointConnectionError(endpoint_url="http://sqs"),
+            ))
+            [job_a] = consumer.poll([registry.get("job-a")], registry, guard)
+        assert sqs.receive_message(QueueUrl=url).get("Messages")
+    else:
+        [job_a] = consumer.poll([registry.get("job-a")], registry, guard)
+        assert sqs.receive_message(QueueUrl=url).get("Messages", []) == []
     assert job_a.get("spot_notice") is None
-    assert sqs.receive_message(QueueUrl=url).get("Messages", []) == []
     [pending] = inbox.scan()["Items"]
     assert pending["raw_event"] == body
     assert pending["expires_at"] > int(utc_now().timestamp())
@@ -148,6 +210,16 @@ def test_shared_queue_survives_single_job_poll_and_consumer_restart(
         restarted.poll([registry.get("job-a")], registry, guard)
         assert inbox.scan()["Items"] == [pending]
         registry.create("job-b", state="RUNNING", region=region, instance_id="i-b")
+    if scenario == "cleanup-interrupted":
+        with monkeypatch.context() as patch:
+            patch.setattr(restarted.inbox, "delete_item", Mock(
+                side_effect=EndpointConnectionError(endpoint_url="http://dynamodb"),
+            ))
+            _, attached = restarted.poll(
+                [registry.get("job-a"), registry.get("job-b")], registry, guard,
+            )
+        assert inbox.scan()["Items"] == [pending]
+        restarted = SpotNoticeQueues.from_environment(session, ledger)
     job_a, job_b = restarted.poll(
         [registry.get("job-a"), registry.get("job-b")], registry, guard,
     )
@@ -156,6 +228,8 @@ def test_shared_queue_survives_single_job_poll_and_consumer_restart(
     assert job_b["spot_notice"]["execution_epoch"] == job_b["execution_epoch"]
     assert inbox.scan()["Items"] == []
     assert sqs.receive_message(QueueUrl=url).get("Messages", []) == []
+    if scenario == "cleanup-interrupted":
+        assert job_b["version"] == attached["version"]
 
     sqs.send_message(QueueUrl=url, MessageBody=body)
     assert restarted.poll([job_b], registry, guard) == [job_b]

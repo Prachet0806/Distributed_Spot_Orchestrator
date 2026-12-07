@@ -10,6 +10,9 @@ import subprocess
 from abc import ABC, abstractmethod
 
 
+SFTP_MAX_PREFETCH_REQUESTS = 64
+
+
 def emu_trust_mode() -> bool:
     return os.getenv("EMU_TRUST_MODE", "").lower() in ("1", "true", "yes")
 
@@ -126,7 +129,13 @@ class SSHWorkerTransport(WorkerTransport):
                     fetch(src, dst)
                     dst.chmod(stat.S_IMODE(entry.st_mode))
                 elif stat.S_ISREG(entry.st_mode):
-                    sftp.get(src, str(dst))
+                    # Keep no more reads in flight than the OpenSSH server
+                    # supports. Paramiko otherwise allocates requests for the
+                    # entire file, which can stall large checkpoint pulls.
+                    sftp.get(
+                        src, str(dst),
+                        max_concurrent_prefetch_requests=SFTP_MAX_PREFETCH_REQUESTS,
+                    )
                     dst.chmod(stat.S_IMODE(entry.st_mode))
                 else:
                     raise RuntimeError("checkpoint contains an unsupported file type")

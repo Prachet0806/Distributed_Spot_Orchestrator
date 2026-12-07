@@ -32,7 +32,7 @@ EC2, S3 and worker-image behavior require the live acceptance gate in the
 | S04 | Deadline exhausted pre-fence → abort/replan path | done (emulated) | `deadline-drift`/`plan-expired` signals + bounded successor execution (`orchestrator/replan.py`, `tests/test_replan_wiring.py`); live deadline drill scheduled |
 | S05 | Corruption during persist → never DURABLE | done | `tests/test_transition_stores.py` (checksum + manifest gates) |
 | S06 | Fencing failure → `RECONCILIATION_REQUIRED`, no inferred success | done | `tests/test_execution_kernel.py` |
-| S07 | Split-brain / ownership conflict → gate, no auto-choice | partial | gate unit done (`tests/test_correctness.py`); integrated live drill remains in M5 |
+| S07 | Split-brain / ownership conflict → gate, no auto-choice | partial | gate unit done (`tests/test_correctness.py`); integrated live drill remains in CP6 |
 | S08 | UNKNOWN provisioning outcome → resolve, never blind retry | done (emulated) | probe resolution without blind retry (`tests/test_outcome_resolution.py`); live provider-query path scheduled |
 | S09 | CPR crash at every migration state → resume, RPO 0 | done locally; AWS pending | 10-state frontier matrix + UNKNOWN variants (`tests/test_bootstrap_drills.py`); 18/18 coordinator crash cases passed in local suite; provider-backed crash proof remains CP6 |
 | S10 | CPR crash mid-FENCING → matrix outcome | done locally; AWS pending | fence-adjacent unknowns gate on reconciliation; CP2 completed 8/8 local real-runtime response-loss boundaries; provider-backed proof remains CP6 |
@@ -41,8 +41,8 @@ EC2, S3 and worker-image behavior require the live acceptance gate in the
 | S13 | Fencing-matrix rows 4–6 refuse to auto-resolve | partial | gate units done; matrix procedure planned |
 | S14 | Duplicate/out-of-order events → dedup, no double-actuation | done (emulated) | ledger dedup + FAILED-retry-one-attempt + cross-type interleave-once (`tests/test_interruption_ingestion.py`); dispatcher is synchronous by design — a queued backlog with ordering guarantees remains deferred |
 | S15 | REPLAN → successor plan via `supersedes_plan_id` | done (emulated) | signal → budget → fresh-estimate successor → SUCCESS, epoch+1 once (`tests/test_replan_wiring.py::test_s15_expired_plan_replans_to_success`); durable chain-walk budget deferred to Plan Store wiring |
-| S16 | Emergency supersedes pre-fence arbitrage | partial | pre-emption mechanism built (`replan.preempt_with_emergency` + live `supersede_and_replan` with regime override, coordinator-tested); plans admitted to Plan Store with terminal-outcome marking + `find_preemptible_plan` lookup (`tests/test_main_wiring.py`); trigger firing + typed-plan rehydration + step-resume execution remain an M2 engineering gap |
-| S17 | Clock expires mid-FENCING → safe conclusion | done (emulated) | expired post-fence frontiers resume forward-only (COMPLETE_FENCING/I10), pre-fence expire abandons; live clock drill scheduled |
+| S16 | Emergency supersedes pre-fence arbitrage | implemented, local regression coverage | `tests/test_replan_wiring.py` exercises dispatcher pre-emption, verified target retirement and source rollback, one linked successor, and resume through fresh DynamoDB-emulated stores. Ambiguous operations, stale source identity and an unproved target stop automatic execution. |
+| S17 | Clock expires mid-FENCING → safe conclusion | done (emulated) | expired post-fence frontiers resume forward-only (COMPLETE_FENCING/I10), pre-fence expire abandons; live clock drill remains CP6 |
 | S18 | Post-fence INVALID → forward-only, epoch stands | done | `tests/test_execution_kernel.py` |
 | S19 | INCONCLUSIVE validation → Recovery Policy, never silent promote | done (emulated) | validator verdicts + stale-L2 → INCONCLUSIVE + real-validator coordinator paths + sinkless INCONCLUSIVE never-promotes (`tests/test_validator_probes.py`, 12 tests); live executor drills scheduled |
 | S20 | GC with locked/active checkpoints → never deletes | done | `tests/test_transition_stores.py` |
@@ -66,7 +66,7 @@ EC2, S3 and worker-image behavior require the live acceptance gate in the
 | Operation retries reuse one idempotency identity | provision/transfer/persist triple-execute tests | done (emulated) |
 | Workers cannot decide policy or authorize operations | controller primitive-only + refusal tests | done (emulated) |
 | Ownership uncertainty gates recovery | gate + refusal-to-decide tests | done |
-| Deadline expiry cannot interrupt active fencing | S17 | done (emulated); live clock drill remains |
+| Deadline expiry cannot interrupt active fencing | S17 | done (emulated); live clock drill remains CP6 |
 | Each datum has one persistence authority | store ownership tests | done |
 | V2 engine identity is immutable | `test_models_v2.py` pinning | done (sole-engine CLI, strict records/states, and executor-alias rejection) |
 | Partial checkpoint data is never durable | S05 | done |

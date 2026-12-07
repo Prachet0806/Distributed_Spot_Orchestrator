@@ -59,6 +59,10 @@ class OperationStore:
         self._keys_by_id[operation_id] = matches[0]["operation_key"]
         return matches[0]
 
+    def get_by_key(self, operation_key):
+        """Read the primary key, including operations issued before step binding."""
+        return self._docs.get(operation_key)
+
     def finish(self, operation_id, state, *, result=None, error=None):
         if state not in {"SUCCEEDED", "FAILED", "UNKNOWN"}:
             raise ValueError(state)

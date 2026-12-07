@@ -3,31 +3,15 @@
 from dataclasses import fields
 from datetime import datetime, timezone
 
-from orchestrator.migration_planner import MigrationPlan, MigrationPlanner
+from orchestrator.migration_planner import MigrationPlanner
 from orchestrator.migration_coordinator import MigrationExecutionState
-from orchestrator.policy_engine import PolicyDecision, Decision, MigrationRegime
-from orchestrator.recovery_feasibility import PlanStepDuration
 
 
 def decode_plan(doc):
-    data = dict(doc["execution_plan"])
-    for key in ("created_at", "expires_at", "absolute_deadline"):
-        if data.get(key):
-            data[key] = datetime.fromisoformat(data[key])
-    data["regime"] = MigrationRegime(data["regime"])
-    policy = dict(data["policy_decision"])
-    policy["decision"], policy["regime"] = (
-        Decision(policy["decision"]),
-        MigrationRegime(policy["regime"]),
-    )
-    if policy.get("expires_at"):
-        policy["expires_at"] = datetime.fromisoformat(policy["expires_at"])
-    data["policy_decision"] = PolicyDecision(**policy)
-    data["steps"] = [PlanStepDuration(**step) for step in data["steps"]]
-    plan = MigrationPlan(**data)
-    if (
-        plan.plan_hash != doc["plan_hash"]
-        or MigrationPlanner.compute_hash(plan) != plan.plan_hash
+    plan = MigrationPlanner.from_document(doc["execution_plan"])
+    if plan.plan_hash != doc["plan_hash"] or any(
+        key in doc and doc[key] != getattr(plan, key)
+        for key in ("plan_id", "job_id", "migration_id", "execution_epoch", "regime")
     ):
         raise ValueError("recovery plan integrity check failed")
     return plan
@@ -102,6 +86,15 @@ class RecoveryController:
             )
         doc = self.plans.get_plan(request["plan_id"])
         plan = decode_plan(doc)
+        if doc.get("outcome") == "SUPERSEDED":
+            from orchestrator.replan import s16_successor_id
+
+            try:
+                self.plans.get_plan(s16_successor_id(plan.plan_id))
+            except KeyError:
+                pass  # cleanup may have completed before a successor was admitted
+            else:
+                raise ValueError("recovery must use the admitted S16 successor")
         if plan.job_id != job["job_id"] or job.get("active_migration_id") not in {
             None,
             plan.migration_id,

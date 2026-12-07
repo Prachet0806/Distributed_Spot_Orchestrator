@@ -9,6 +9,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 import yaml
+from orchestrator.risk_evidence import UNKNOWN_INTERRUPTION_RISK
 
 if TYPE_CHECKING:
     from orchestrator.candidate_compatibility import CompatibilityStatus
@@ -277,13 +278,11 @@ class PlacementEngine:
             return float(getattr(bd, "expected_total_cost", 1.0) or 1.0)
         return float(getattr(ca, "expected_total_cost", 1.0) or 1.0)
 
-    def _extract_risk(self, inp: PlacementInput) -> float:
+    def _extract_risk(self, inp: PlacementInput) -> float | None:
         ra = inp.risk_analysis
-        if ra is None:
-            return 0.5
         if isinstance(ra, dict):
-            return float(ra.get("interruption_probability", 0.5))
-        return float(getattr(ra, "interruption_probability", 0.5))
+            return ra.get("interruption_probability", UNKNOWN_INTERRUPTION_RISK)
+        return getattr(ra, "interruption_probability", UNKNOWN_INTERRUPTION_RISK)
 
     def _compute_locality_score(self, inp: PlacementInput) -> float:
         topo = inp.topology or {}
@@ -314,7 +313,9 @@ class PlacementEngine:
 
     def _compute_risk_score(self, inp: PlacementInput) -> float:
         risk = self._extract_risk(inp)
-        return max(0.0, 1.0 - risk)
+        if risk is UNKNOWN_INTERRUPTION_RISK:
+            return 0.5  # Neutral placement score for an unavailable dimension.
+        return max(0.0, 1.0 - float(risk))
 
     def _build_rationale(self, inp: PlacementInput, total: float) -> list[str]:
         reasons = [f"Total score: {total:.3f}"]

@@ -5,8 +5,13 @@ Vehicles: S09/S10-adjacent crash-recovery evidence (emulated), IA-1
 """
 
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import Mock
 
+import boto3
 import pytest
+from moto import mock_aws
 
 from orchestrator.bootstrap import bootstrap_recovery
 from orchestrator.control_plane_lease import (
@@ -137,6 +142,63 @@ def test_lease_dynamo_uses_conditional_writes():
     assert store.renew("cpr-primary", "cpr-a", 1, "2099-01-01") is True
     cond = table.updates[0]["ConditionExpression"]
     assert "version" in cond and "owner" in cond
+
+
+@mock_aws
+def test_dynamo_lease_acquisition_race_and_expiry_fence_the_old_owner():
+    ddb = boto3.resource("dynamodb", region_name="us-east-1")
+    ddb.create_table(
+        TableName="leases", BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "lease_id", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "lease_id", "AttributeType": "S"}],
+    )
+    clock = _Clock()
+    barrier = Barrier(2)
+    contenders = [
+        ControlPlaneLease(
+            LeaseStore("leases", boto3.resource("dynamodb", region_name="us-east-1")),
+            owner=owner, wall_clock=clock,
+        )
+        for owner in ("a", "b")
+    ]
+
+    def acquire(lease):
+        barrier.wait(timeout=5)
+        return lease.acquire()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        acquired = list(pool.map(acquire, contenders))
+    assert sum(acquired) == 1
+    leader, rival = contenders[acquired.index(True)], contenders[acquired.index(False)]
+    clock.advance(15)
+    assert leader.heartbeat()
+    clock.advance(50)
+    assert rival.acquire()
+    assert rival.generation == leader.generation + 1
+    with pytest.raises(RuntimeError, match="not fresh"):
+        leader.assert_fresh()
+    assert not leader.heartbeat()
+
+
+@pytest.mark.parametrize("failed_step", ["get", "renew"])
+def test_lease_storage_uncertainty_fences_the_holder(monkeypatch, failed_step):
+    clock = _Clock()
+    store = LeaseStore()
+    lease = ControlPlaneLease(store, wall_clock=clock)
+    assert lease.acquire()
+    original = getattr(store, failed_step)
+
+    def lost_response(*args, **kwargs):
+        original(*args, **kwargs)
+        raise TimeoutError("response lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, failed_step, Mock(side_effect=lost_response))
+        with pytest.raises(TimeoutError):
+            lease.heartbeat() if failed_step == "renew" else lease.assert_fresh()
+    assert not lease.is_holder()
+    with pytest.raises(RuntimeError, match="not fresh"):
+        lease.assert_fresh()
 
 
 # -- plan-step CAS --

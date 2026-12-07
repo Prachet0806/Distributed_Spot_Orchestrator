@@ -72,7 +72,34 @@ class LocalArtifactClient:
     def download_file(self, bucket, key, destination, **kwargs):
         shutil.copyfile(self._path(bucket, key), destination)
 
-    def delete_object(self, Bucket, Key):
+    def get_paginator(self, operation_name):
+        if operation_name != "list_object_versions":
+            raise ValueError(f"unsupported local artifact operation: {operation_name}")
+        return _LocalVersions(self)
+
+    def delete_object(self, Bucket, Key, VersionId=None):
+        if VersionId not in (None, "null"):
+            raise ValueError("the filesystem artifact client only has an unversioned object")
         path = self._path(Bucket, Key)
         path.unlink(missing_ok=True)
         path.with_name(path.name + ".metadata").unlink(missing_ok=True)
+
+
+class _LocalVersions:
+    def __init__(self, client):
+        self.client = client
+
+    def paginate(self, Bucket, Prefix):
+        prefix = self.client._path(Bucket, Prefix)
+        bucket = self.client._path(Bucket, "")
+        versions = []
+        if prefix.parent.exists():
+            for path in prefix.parent.iterdir():
+                if (
+                    path.is_file() and path.name.startswith(prefix.name)
+                    and not path.name.endswith(".metadata")
+                ):
+                    versions.append({
+                        "Key": path.relative_to(bucket).as_posix(), "VersionId": "null",
+                    })
+        yield {"Versions": versions}

@@ -130,6 +130,35 @@ def test_risk_evidence_expires_and_is_pool_specific(tmp_path):
     assert provider("us-west-2", "c6i.large") == {}
 
 
+@pytest.mark.parametrize("field,value", [
+    ("observed_at", 123),
+    ("observed_at", "2026-12-07T00:00:00"),
+    ("source", ["model"]),
+    ("source", "  "),
+    ("horizon_seconds", 86400),
+    ("interruption_probability", True),
+    ("interruption_probability", -0.01),
+    ("interruption_probability", 1.01),
+])
+def test_risk_evidence_rejects_invalid_input_shapes(tmp_path, field, value):
+    now = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    path = tmp_path / "risk.json"
+    item = {
+        "observed_at": now.isoformat(), "horizon_seconds": 3600,
+        "interruption_probability": 0.0, "source": "synthetic-fixture",
+    }
+    key = "pool-us-west-2-c6i.large"
+
+    def write(entry):
+        path.write_text(json.dumps({"schema": "risk-evidence/v1", "pools": {key: entry}}))
+
+    provider = RiskEvidenceFile(path, clock=lambda: now)
+    write(item)
+    assert provider("us-west-2", "c6i.large")["interruption_probability"] == 0.0
+    write({**item, field: value})
+    assert provider("us-west-2", "c6i.large") == {}
+
+
 def test_estimator_ignores_missing_old_and_previous_epoch_progress():
     estimator = WorkloadEstimator()
     now = datetime.now(timezone.utc)
@@ -455,6 +484,17 @@ def test_plan_hash_tampering_blocks_recovery():
     coordinator.rollback_source.assert_not_called()
 
 
+def test_operator_cannot_recover_the_predecessor_of_an_admitted_s16_successor():
+    from orchestrator.replan import s16_successor_id
+
+    controller, job, coordinator, plans, _ = recovery_fixture()
+    plans.mark_plan_outcome("p", "SUPERSEDED")
+    plans.put_plan_doc({"plan_id": s16_successor_id("p")})
+    with pytest.raises(ValueError, match="admitted S16 successor"):
+        controller.resolve(job)
+    coordinator.rollback_source.assert_not_called()
+
+
 def test_recovery_hash_survives_dynamo_integral_float_roundtrip():
     from tests.test_outcome_resolution import _plan
 
@@ -673,7 +713,11 @@ def test_health_http_status_tracks_readiness():
 
 
 @pytest.mark.parametrize(
-    "scenario", ["arbitrage", "queued-interruption", "expired-notice", "rebalance", "aborted"]
+    "scenario", [
+        "arbitrage", "queued-interruption", "expired-notice", "rebalance",
+        "aborted", "missing-pricing", "missing-risk", "emergency-without-price",
+        "emergency-without-risk",
+    ]
 )
 def test_production_iteration_routes_notices_and_records_canonical_plan(scenario):
     from orchestrator.local_runtime import create_context
@@ -718,8 +762,16 @@ def test_production_iteration_routes_notices_and_records_canonical_plan(scenario
         registry=registry,
         watcher=SimpleNamespace(
             poll=lambda: {
-                "us-west-2": {"price": 0.5, "interruption_probability": 0.1},
-                "us-east-1": {"price": 0.01, "interruption_probability": 0.01},
+                "us-west-2": {
+                    "price": 0.5,
+                    "interruption_probability": None if scenario == "emergency-without-risk" else 0.1,
+                },
+                "us-east-1": {
+                    "price": 0.01,
+                    "interruption_probability": (
+                        None if scenario in {"missing-risk", "emergency-without-risk"} else 0.01
+                    ),
+                },
             }
         ),
         pool_store=pools,
@@ -734,8 +786,21 @@ def test_production_iteration_routes_notices_and_records_canonical_plan(scenario
         readiness_evidence_provider=lambda _: ready_evidence(),
         migrate=True,
     )
+    context.values["cfg"]["raw"] = {
+        "checkpoint_economics": {
+            "source": "synthetic decision fixture",
+            "bucket_region": "us-east-1",
+            "upload_usd_per_gb": {"us-west-2": 0.02},
+            "download_usd_per_gb": {"us-east-1": 0.0},
+            "storage_usd_per_gb_month": 0.025,
+            "retention_seconds": 108000,
+        }
+    }
+    if scenario in {"missing-pricing", "emergency-without-price"}:
+        context.values["cfg"]["raw"] = {}
     dispatcher = None
-    if scenario in {"queued-interruption", "expired-notice", "rebalance"}:
+    emergencies = {"queued-interruption", "emergency-without-price", "emergency-without-risk"}
+    if scenario in emergencies | {"expired-notice", "rebalance"}:
         signalled_at = datetime.now(timezone.utc)
         if scenario == "expired-notice":
             signalled_at -= timedelta(minutes=3)
@@ -765,11 +830,13 @@ def test_production_iteration_routes_notices_and_records_canonical_plan(scenario
             dispatcher.close()
             assert not dispatcher.errors
             assert dispatcher.submit.call_args.kwargs["emergency"] == (
-                scenario == "queued-interruption"
+                scenario in emergencies
             )
-    if scenario == "expired-notice":
+    if scenario in {"expired-notice", "missing-pricing", "missing-risk"}:
         executor.execute_plan.assert_not_called()
         context.values["event_dispatcher"].dispatch.assert_not_called()
+        if scenario == "missing-risk":
+            assert context.values["favorable_streaks"]["j"] == 0
         return
     executor.execute_plan.assert_called_once()
     plan = executor.execute_plan.call_args.args[0]
@@ -777,20 +844,29 @@ def test_production_iteration_routes_notices_and_records_canonical_plan(scenario
     assert plan.source_region == "us-west-2"
     expected_regime = {
         "queued-interruption": MigrationRegime.EMERGENCY,
+        "emergency-without-price": MigrationRegime.EMERGENCY,
+        "emergency-without-risk": MigrationRegime.EMERGENCY,
         "rebalance": MigrationRegime.PROACTIVE,
     }.get(scenario, MigrationRegime.ARBITRAGE)
     assert plan.regime == expected_regime
     assert context.values["plan_store"].get_plan(plan.plan_id)["outcome"] == (
         "ABORTED" if scenario == "aborted" else "SUCCEEDED"
     )
-    if scenario == "queued-interruption":
+    if scenario in emergencies:
         event = context.values["event_dispatcher"].dispatch.call_args.args[0]
         assert plan.absolute_deadline.isoformat() == event.payload["absolute_deadline"]
     else:
         context.values["event_dispatcher"].dispatch.assert_not_called()
     record = context.values["history"]._records[0]
+    if scenario in {"emergency-without-price", "emergency-without-risk"}:
+        assert record.cost_analysis == {}
+        return
     assert record.cost_analysis["expected_savings"] > 0
     assert record.cost_analysis["completion_time_delta"] >= 335
+    assert record.cost_analysis["checkpoint_storage_cost"] > 0
+    assert record.cost_analysis["input_evidence"]["target_region"] == "us-east-1"
+    assert record.cost_analysis["input_evidence"]["upload_transfer_cost_per_gb"] == 0.02
+    assert record.cost_analysis["input_evidence"]["download_transfer_cost_per_gb"] == 0.0
 
 
 def test_fixture_progress_reaches_running_job_registry(tmp_path, monkeypatch):

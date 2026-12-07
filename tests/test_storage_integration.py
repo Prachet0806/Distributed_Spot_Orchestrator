@@ -157,6 +157,66 @@ class TestS3ManagerIntegration:
         with pytest.raises(RuntimeError, match="immutable"):
             manager.upload("checkpoint-a", src=str(images))
 
+    def test_invalid_late_tar_member_leaves_no_published_checkpoint(self, s3_setup, tmp_path):
+        import hashlib
+        import io
+        import json
+        import tarfile
+
+        from storage.s3_manager import S3Manager
+
+        s3, bucket = s3_setup
+        archive = tmp_path / "checkpoint.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for name in ("checkpoint/core-1.img", "checkpoint/../../escaped"):
+                member = tarfile.TarInfo(name)
+                member.size = 4
+                tar.addfile(member, io.BytesIO(b"core"))
+        raw = archive.read_bytes()
+        key = "test-job.tar.gz"
+        s3.put_object(Bucket=bucket, Key=key, Body=raw)
+        manifest = {
+            "schema_version": "1",
+            "job_id": "test-job",
+            "artifact": {
+                "key": key,
+                "size_bytes": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            },
+        }
+        s3.put_object(
+            Bucket=bucket, Key="test-job.manifest.json", Body=json.dumps(manifest)
+        )
+        destination = tmp_path / "restored"
+        with pytest.raises(RuntimeError, match="Unsafe archive member"):
+            S3Manager(bucket).download("test-job", dst=str(destination))
+        assert not destination.exists()
+        assert not (tmp_path / "escaped").exists()
+        assert not list(tmp_path.glob("checkpoint-download-*"))
+
+    def test_incompressible_checkpoint_upload_and_replay(
+        self, s3_setup, tmp_path, monkeypatch
+    ):
+        import random
+        from storage import s3_manager
+
+        s3, bucket = s3_setup
+        monkeypatch.setattr(s3_manager, "_MIN_INCOMPRESSIBLE_BYTES", 4 * 1024**2)
+        images = tmp_path / "images"
+        images.mkdir()
+        (images / "core-1.img").write_bytes(b"core")
+        (images / "inventory.img").write_bytes(b"inventory")
+        pages = random.Random(17).randbytes(4 * 1024**2)
+        (images / "pages-1.img").write_bytes(pages)
+        manager = s3_manager.S3Manager(bucket)
+        key = manager.upload("checkpoint-a", images)
+        assert s3.head_object(Bucket=bucket, Key=key)["Metadata"]["gzip-level"] == "0"
+        monkeypatch.setattr(s3_manager, "_checkpoint_gzip_level", lambda _: 9)
+        assert manager.upload("checkpoint-a", images) == key
+        restored = tmp_path / "restored"
+        manager.download("checkpoint-a", restored)
+        assert (restored / "pages-1.img").read_bytes() == pages
+
 
 class TestDynamoRegistryIntegration:
     """Integration tests for DynamoDB registry."""

@@ -12,8 +12,9 @@ execution path exists. On interruption, it attempts deadline-bounded recovery.
 
 The product is experimental. Local and emulated evidence does not qualify an
 AWS deployment or prove savings. See the [delivery roadmap](mvp-and-product-roadmap.md),
-[remediation ledger](p1-p2-remediation.md) and
-[runtime evidence](local-runtime-qualification.md).
+[current checkpoint status](mvp-completion-checkpoints.md),
+[native acceptance evidence](cp1-cp3-local-acceptance.md) and
+[remediation ledgers](p1-p2-remediation.md#current-release-gates).
 
 ## Users and needs
 
@@ -78,7 +79,8 @@ These limits must be explicit to pilot users.
 ## Acceptance
 
 Release requires every M0–M5 exit criterion in the
-[roadmap](mvp-and-product-roadmap.md), including native runtime qualification,
+[roadmap](mvp-and-product-roadmap.md) and CP1–CP6 exit criterion in the
+[checkpoint tracker](mvp-completion-checkpoints.md), including native runtime qualification,
 operator journeys, failure and concurrency drills, live AWS acceptance,
 measured economics, soak and teardown evidence. No implementation status or
 test pass alone constitutes release acceptance.

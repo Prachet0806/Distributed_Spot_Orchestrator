@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -58,6 +59,12 @@ def restore_status(
 ):
     issued, result_path = _paths(operation_id, journal_root)
     request = _request(operation_id, images_dir, images_root)
+    if issued.parent.is_symlink():
+        raise PermissionError("restore journal paths must not be symbolic links")
+    if issued.parent.exists():
+        _require_root_private(issued.parent, "restore journal")
+    if issued.is_symlink() or result_path.is_symlink():
+        raise PermissionError("restore journal records must not be symbolic links")
     if not issued.is_file():
         return {"state": "UNKNOWN", "reason": "restore command was not durably issued"}
     if json.loads(issued.read_text()) != request:
@@ -96,11 +103,16 @@ def restore_status(
     }
 
 
+def _require_root_private(path, label):
+    if os.name == "posix":
+        metadata = path.lstat()
+        if stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o077:
+            raise PermissionError(f"{label} must be private to root")
+
+
 def _read_boot_provider(identity_path):
     boot_path = Path(identity_path)
-    boot_stat = boot_path.stat()
-    if os.name == "posix" and (boot_stat.st_uid != 0 or boot_stat.st_mode & 0o077):
-        raise PermissionError("worker boot identity must be private to root")
+    _require_root_private(boot_path, "worker boot identity")
     return json.loads(boot_path.read_text()).get("provider")
 
 
@@ -117,7 +129,7 @@ def run_restore(
 ):
     issued, result_path = _paths(operation_id, journal_root)
     request = _request(operation_id, images_dir, images_root)
-    if issued.is_file():
+    if issued.is_file() or issued.is_symlink():
         return restore_status(
             operation_id,
             images_dir,
@@ -139,11 +151,10 @@ def run_restore(
     elif provider != "local":
         raise ValueError("unsupported worker provider for restore")
     root = issued.parent
+    if root.is_symlink() or result_path.is_symlink():
+        raise PermissionError("restore journal paths must not be symbolic links")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if os.name == "posix":
-        stat = root.stat()
-        if stat.st_uid != 0 or stat.st_mode & 0o077:
-            raise PermissionError("restore journal must be private to root")
+    _require_root_private(root, "restore journal")
     try:
         fd = os.open(issued, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:

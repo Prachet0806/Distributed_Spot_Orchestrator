@@ -7,6 +7,7 @@ from orchestrator.candidate_compatibility import CompatibilityAssessment
 from orchestrator.candidate_readiness import ReadinessAssessment
 from orchestrator.cost_risk_evaluator import CostAnalysis, RecoveryCostAnalysis
 from orchestrator.recovery_feasibility import RecoveryFeasibility
+from orchestrator.risk_evidence import UNKNOWN_INTERRUPTION_RISK
 from orchestrator.workload_estimator import WorkloadEstimate
 
 
@@ -86,6 +87,12 @@ class ArbitragePolicy:
     def __init__(self, config: ArbitragePolicyConfig = None):
         self.config = config or ArbitragePolicyConfig()
 
+    def savings_threshold(self, workload_type: str) -> float:
+        return max(
+            self.config.workload_thresholds.get(workload_type.lower(), 0.12),
+            self.config.min_savings_margin,
+        )
+
     def decide(
         self,
         stay_analysis: CostAnalysis,
@@ -136,8 +143,7 @@ class ArbitragePolicy:
                 policy_version=self.config.policy_version,
             )
 
-        threshold = self.config.workload_thresholds.get(workload_type, 0.12)
-        threshold = max(threshold, self.config.min_savings_margin)
+        threshold = self.savings_threshold(workload_type)
 
         savings_ratio = best.cost_breakdown.expected_savings / max(
             stay_analysis.cost_breakdown.expected_total_cost, 0.001
@@ -289,15 +295,24 @@ class ProactivePolicy:
         ready_assessments: list[ReadinessAssessment],
         risk_context: dict,
     ) -> PolicyDecision:
-        current_risk = risk_context.get("interruption_probability", 0.0)
+        current_risk = risk_context.get(
+            "interruption_probability", UNKNOWN_INTERRUPTION_RISK
+        )
         if (
             not risk_context.get("rebalance_recommended")
-            and current_risk < self.config.risk_threshold
+            and (
+                current_risk is UNKNOWN_INTERRUPTION_RISK
+                or current_risk < self.config.risk_threshold
+            )
         ):
             return PolicyDecision(
                 decision=Decision.STAY,
                 regime=MigrationRegime.PROACTIVE,
-                reason="risk_below_threshold",
+                reason=(
+                    "risk_evidence_unavailable"
+                    if current_risk is UNKNOWN_INTERRUPTION_RISK
+                    else "risk_below_threshold"
+                ),
                 target_candidate_id=None,
                 confidence=0.8,
                 metadata={

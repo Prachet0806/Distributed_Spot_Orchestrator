@@ -127,6 +127,7 @@ class MigrationPlanner:
         config_versions: dict | None = None,
         migration_id: str | None = None,
         source_identity: dict | None = None,
+        plan_id: str | None = None,
     ) -> MigrationPlan:
         hit = self._issued.get(migration_id or "")
         if hit is not None and (hit.supersedes_plan_id or "") == (
@@ -134,7 +135,7 @@ class MigrationPlanner:
         ):
             return hit  # duplicate creation request → idempotent return
         migration_id = migration_id or uuid.uuid4().hex
-        plan_id = f"plan-{uuid.uuid4().hex[:16]}"
+        plan_id = plan_id or f"plan-{uuid.uuid4().hex[:16]}"
         created_at = utc_now()
 
         if regime == MigrationRegime.EMERGENCY:
@@ -229,6 +230,8 @@ class MigrationPlanner:
         decision = dict(data["policy_decision"])
         decision["decision"] = Decision(decision["decision"])
         decision["regime"] = MigrationRegime(decision["regime"])
+        if decision.get("expires_at"):
+            decision["expires_at"] = datetime.fromisoformat(decision["expires_at"])
         data["policy_decision"] = PolicyDecision(**decision)
         data["regime"] = MigrationRegime(data["regime"])
         data["steps"] = [PlanStepDuration(**step) for step in data["steps"]]
@@ -330,6 +333,15 @@ class MigrationPlanner:
                 for s in plan.steps
             ],
         }
+        if plan.input_snapshot_versions.get("s16_event_id"):
+            canonical.update(
+                created_at=plan.created_at,
+                safety_margin_seconds=plan.safety_margin_seconds,
+                estimated_critical_path_seconds=plan.estimated_critical_path_seconds,
+                plan_version=plan.plan_version,
+                policy_decision=plan.policy_decision,
+                steps=plan.steps,
+            )
         return hashlib.sha256(
             json.dumps(decode(encode(canonical)), sort_keys=True, default=str).encode()
         ).hexdigest()

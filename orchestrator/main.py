@@ -50,7 +50,7 @@ from orchestrator.constants import (
     PRICE_CACHE_TTL,
     STUCK_JOB_THRESHOLD,
 )
-from orchestrator.cost_risk_evaluator import CostRiskEvaluator
+from orchestrator.cost_risk_evaluator import CostRiskEvaluator, checkpoint_pricing
 from orchestrator.metrics import get_metrics
 from orchestrator.spot_notices import SpotNoticeQueues, select_notice
 from orchestrator.migration_coordinator import MigrationCoordinator
@@ -72,6 +72,7 @@ from orchestrator.recovery_feasibility import (
     build_emergency_plan_steps,
 )
 from orchestrator.transfer_manager import TransferManager
+from orchestrator.risk_evidence import UNKNOWN_INTERRUPTION_RISK
 from orchestrator.validator import Validator
 from orchestrator.watcher import SpotPriceWatcher
 from orchestrator.workload_estimator import (
@@ -849,6 +850,94 @@ def quarantine_restart_frontiers(report, plan_store, registry, log):
             registry.transition(item["job_id"], "RECONCILIATION_REQUIRED")
 
 
+def _s16_predecessor(plan_store, plan_id):
+    from orchestrator.recovery_controller import decode_plan
+
+    doc = plan_store.get_plan(plan_id)
+    plan = decode_plan(doc)
+    if doc.get("outcome") != "SUPERSEDED" or plan.regime != MigrationRegime.ARBITRAGE:
+        raise ValueError("S16 predecessor has no safe supersession outcome")
+    return plan
+
+
+def _load_s16_successor(plan_store, doc):
+    from orchestrator.recovery_controller import decode_plan
+    from orchestrator.replan import s16_successor_id
+
+    if not (doc.get("execution_plan", {}).get("input_snapshot_versions") or {}).get("s16_event_id"):
+        return None
+    plan = decode_plan(doc)
+    if (not plan.is_emergency() or not plan.supersedes_plan_id
+        or plan.plan_id != s16_successor_id(plan.supersedes_plan_id)
+        or plan.absolute_deadline is None or plan.expires_at != plan.absolute_deadline):
+        raise ValueError("S16 successor identity or interruption deadline is invalid")
+    predecessor = _s16_predecessor(plan_store, plan.supersedes_plan_id)
+    fields = ("migration_id", "job_id", "execution_epoch", "pid", "source_host",
+              "source_instance_id", "source_process_start", "source_region")
+    if any(getattr(plan, field) != getattr(predecessor, field) for field in fields):
+        raise ValueError("S16 successor changed predecessor ownership")
+    return plan
+
+
+def _select_s16_restart_plans(report, plans, log):
+    """Only typed S16 successors are eligible for automatic pre-fence resume."""
+    candidates = {}
+    for item in report["resumed"]:
+        try:
+            plan = _load_s16_successor(plans, plans.get_plan(item["plan_id"]))
+            if plan is not None:
+                candidates.setdefault(plan.job_id, []).append(plan)
+        except (ValueError, TypeError, KeyError):
+            log.warning("Invalid S16 restart plan %s", item["plan_id"], exc_info=True)
+    selected = {job_id: group[0] for job_id, group in candidates.items() if len(group) == 1}
+    report["resumed"] = [
+        item for item in report["resumed"]
+        if item["job_id"] not in selected or item["plan_id"] != selected[item["job_id"]].plan_id
+    ]
+    return selected
+
+
+def _resume_s16_iteration(context, plan):
+    values = context.values
+    if not plan.is_expired():
+        try:
+            values["initial_readiness_guard"](plan.target_pool_id)
+        except RuntimeError:
+            return  # readiness refresh owns the wait; the notice deadline still applies
+    limiter = values.get("emergency_rate_limiter")
+    if limiter is not None and not limiter.acquire(timeout=0):
+        return
+    try:
+        values["_cpr_lease"].assert_fresh()
+        executor = values["_wired_coordinator"]()
+        outcome = executor.resume_plan(plan)
+        if outcome.current_state.value == "SUCCESS":
+            _mark_plan_outcome(values["plan_store"], plan, "SUCCEEDED", values["log"])
+            values["_seen_interruptions"].add(plan.input_snapshot_versions["s16_event_id"])
+            values["last_migration_ts"][plan.job_id] = context.wall_clock()
+            history = values.get("history")
+            if history is not None:
+                history.record_start(plan, plan.policy_decision, None, None)
+                history.record_completion(plan.migration_id, "SUCCESS")
+        else:
+            raise RuntimeError(f"S16 resume ended in {outcome.current_state.value}")
+    except Exception:
+        values["log"].exception("S16 restart could not safely resume %s", plan.plan_id)
+        values["_cpr_lease"].assert_fresh()
+        current = values["registry"].get(plan.job_id)
+        if (current["execution_epoch"] == plan.execution_epoch
+            and current.get("active_migration_id") == plan.migration_id
+            and current["state"] == "MIGRATING"):
+            values["registry"].transition(
+                plan.job_id, "RECONCILIATION_REQUIRED", expected_version=current["version"],
+                expected_epoch=plan.execution_epoch,
+            )
+    finally:
+        values["s16_restart_plans"].pop(plan.job_id, None)
+        if limiter is not None:
+            limiter.release()
+
+
 def _read_job_notice(job, context):
     args = context.values["args"]
     ingestion = context.values["_ingestion"]
@@ -1017,9 +1106,9 @@ def run_iteration(context):
         for item in jobs:
             job_id = item["job_id"]
             notice_doc = notices.get(job_id)
-            emergency = _interruption_event(
+            interruption = _interruption_event(
                 item, item.get("region") or args.current_region, notice_doc, context,
-            ) is not None
+            )
             values = {
                 **context.values,
                 "dispatcher": None,
@@ -1032,7 +1121,8 @@ def run_iteration(context):
             dispatcher.submit(
                 job_id,
                 lambda child=child: run_iteration(child),
-                emergency=emergency,
+                emergency=interruption is not None or job_id in context.values.get("s16_restart_plans", {}),
+                interruption=interruption,
             )
         context.values.update(price_cache=price_cache, last_reconcile=last_reconcile)
         return True
@@ -1069,6 +1159,19 @@ def _run_job_iteration(context, job, prices, now):
     current_region = job.get("region") or args.current_region
     if not job_id or not current_region:
         return
+    resume = context.values.get("s16_restart_plans", {}).get(job_id)
+    if args.migrate and resume is not None:
+        _resume_s16_iteration(context, resume)
+        return
+    marker = job.get("s16_preemption")
+    if args.migrate and job["state"] == "RUNNING" and marker:
+        if as_utc(datetime.fromisoformat(marker["deadline"])) <= utc_now():
+            context.values["_cpr_lease"].assert_fresh()
+            registry.transition(
+                job_id, "RECOVERY_REQUIRED", expected_version=job["version"],
+                expected_epoch=job["execution_epoch"], s16_preemption=None,
+            )
+            return
 
     lifecycle = context.values.get("job_lifecycle")
     if args.migrate and lifecycle is not None:
@@ -1129,7 +1232,7 @@ def _run_job_iteration(context, job, prices, now):
 
     workload_type = job.get("workload_type", "medium")
     execution_epoch = job.get("execution_epoch", 0)
-    current_price = prices.get(current_region, {}).get("price", 0)
+    current_price = prices.get(current_region, {}).get("price")
     candidate_prices = {
         r: p["price"] for r, p in prices.items() if r != current_region
     }
@@ -1138,18 +1241,15 @@ def _run_job_iteration(context, job, prices, now):
         return
 
     interruption_risk = prices.get(current_region, {}).get(
-        "interruption_probability"
+        "interruption_probability", UNKNOWN_INTERRUPTION_RISK
     )
-    if interruption_risk is None and regime != MigrationRegime.EMERGENCY:
+    has_source_risk = interruption_risk is not UNKNOWN_INTERRUPTION_RISK
+    if (not has_source_risk or current_price is None) and regime != MigrationRegime.EMERGENCY:
+        favorable_streaks[job_id] = 0
         log.warning(
-            "Job %s lacks interruption-risk evidence; skipping economics", job_id
+            "Job %s lacks source pricing or interruption-risk evidence; skipping economics", job_id
         )
         return
-
-    if interruption_risk is None:
-        interruption_risk = (
-            1.0  # confirmed interruption; never an economic estimate
-        )
 
     observation = None
     if job.get("progress") is not None:
@@ -1238,22 +1338,29 @@ def _run_job_iteration(context, job, prices, now):
         and ready_assessments[r].status.value == "READY"
     ]
 
-    stay_analysis = evaluator.evaluate_stay(
-        current_price, workload_estimate, interruption_risk
+    stay_analysis = (
+        evaluator.evaluate_stay(current_price, workload_estimate, interruption_risk)
+        if current_price is not None and has_source_risk else None
     )
+    pricing_config = context.values.get("cfg", {}).get("raw", {}).get("checkpoint_economics")
     candidate_analyses = []
     for r in emergency_pools:
-        if (
-            regime != MigrationRegime.EMERGENCY
-            and prices[candidate_pools[r].region].get("interruption_probability")
-            is None
-        ):
+        target_region = candidate_pools[r].region
+        target_price = prices[target_region]
+        risk = target_price.get("interruption_probability", UNKNOWN_INTERRUPTION_RISK)
+        pricing = checkpoint_pricing(pricing_config, current_region, target_region)
+        if (stay_analysis is None or risk is UNKNOWN_INTERRUPTION_RISK or pricing is None
+            or not workload_estimate.checkpoint_size_estimate_bytes
+            or not workload_estimate.checkpoint_duration_estimate_seconds
+            or not workload_estimate.remaining_runtime_seconds):
+            log.info("Job %s candidate %s lacks required economics evidence", job_id, r)
             continue
+        pricing_inputs, pricing_evidence = pricing
         ca = evaluator.evaluate_candidate(
             current_price,
-            prices[candidate_pools[r].region]["price"],
+            target_price["price"],
             workload_estimate,
-            prices[candidate_pools[r].region].get("interruption_probability", 1.0),
+            risk,
             checkpoint_size_bytes=workload_estimate.checkpoint_size_estimate_bytes,
             checkpoint_duration_seconds=workload_estimate.checkpoint_duration_estimate_seconds,
             transfer_duration_seconds=definitions[r].get("transfer_seconds", 60.0),
@@ -1273,20 +1380,18 @@ def _run_job_iteration(context, job, prices, now):
                 "finalization_seconds", 10.0
             ),
             stay_interruption_risk=interruption_risk,
+            **pricing_inputs,
         )
+        ca.input_evidence = {
+            **pricing_evidence,
+            "source_region": current_region, "target_region": target_region,
+            "checkpoint_size_bytes": workload_estimate.checkpoint_size_estimate_bytes,
+            "target_risk_source": target_price.get("risk_source"),
+            "target_risk_observed_at": target_price.get("risk_observed_at"),
+        }
         ca.target_pool_id = r
         candidate_analyses.append(ca)
 
-    # Hysteresis bookkeeping (ADR-006): streak of economically
-    # favorable observations per job; reset when no saving candidate.
-    _best_saving = max(
-        (c.cost_breakdown.expected_savings for c in candidate_analyses),
-        default=0.0,
-    )
-    if _best_saving > 0:
-        favorable_streaks[job_id] = favorable_streaks.get(job_id, 0) + 1
-    else:
-        favorable_streaks[job_id] = 0
     _cooldown_cfg = policy.arbitrage.config.cooldown_seconds
     _last = last_migration_ts.get(job_id)
     _cooldown_left = max(0.0, _cooldown_cfg - (now - _last)) if _last else 0.0
@@ -1320,7 +1425,7 @@ def _run_job_iteration(context, job, prices, now):
                         risk_analysis={
                             "interruption_probability": prices[
                                 candidate_pools[r].region
-                            ].get("interruption_probability")
+                            ].get("interruption_probability", UNKNOWN_INTERRUPTION_RISK)
                         },
                         topology={},
                         capacity_confidence=float(
@@ -1370,6 +1475,18 @@ def _run_job_iteration(context, job, prices, now):
                 job_id,
                 exc,
             )
+
+    # Count successive observations that clear the policy's savings margin.
+    # Use only eligible placement candidates, and reset on an evidence gap.
+    favorable = False
+    if regime == MigrationRegime.ARBITRAGE and stay_analysis and candidate_analyses:
+        best_saving = max(c.cost_breakdown.expected_savings for c in candidate_analyses)
+        stay_cost = max(stay_analysis.cost_breakdown.expected_total_cost, 0.001)
+        favorable = (
+            best_saving > 0
+            and best_saving / stay_cost >= policy.arbitrage.savings_threshold(workload_type)
+        )
+    favorable_streaks[job_id] = favorable_streaks.get(job_id, 0) + 1 if favorable else 0
 
     decision, feasibility, absolute_deadline = _decide_migration(
         context, job_id, workload_type, regime, _active_interruption, workload_estimate,
@@ -1579,46 +1696,64 @@ def _execute_migration_decision(
             source_pool_id = job.get("pool_id", f"source-{current_region}")
             target_pool_id = decision.target_candidate_id
 
-            # Economics provenance for the chosen target (not just
-            # iteration-order [0]): match the analysis whose
-            # target_pool_id == decision target.
+            # Emergency recovery may select a feasible target without pricing.
             _chosen_analysis = next(
                 (
                     c
                     for c in candidate_analyses
                     if getattr(c, "target_pool_id", None) == target_pool_id
                 ),
-                candidate_analyses[0] if candidate_analyses else None,
+                None,
             )
-            plan = planner.create_plan(
-                job_id=job_id,
-                execution_epoch=execution_epoch,
-                regime=regime,
-                policy_decision=decision,
-                source_pool_id=source_pool_id,
-                target_pool_id=target_pool_id,
-                workload_estimate=workload_estimate,
-                recovery_feasibility=feasibility
-                if regime == MigrationRegime.EMERGENCY
-                else None,
-                stay_analysis=stay_analysis,
-                candidate_analysis=_chosen_analysis,
-                absolute_deadline=absolute_deadline,
-                source_identity=job,
-            )
-            # Fencing needs the source execution identity at run time.
-            plan.pid = job.get("pid")
-            plan.source_host = job.get("public_ip")
-
-            history.record_start(
-                plan,
-                decision,
-                _chosen_analysis,
-                feasibility if regime == MigrationRegime.EMERGENCY else None,
-            )
-            # S16 seam: admit the plan so crash recovery and the
-            # pre-emption lookup can see it (best-effort).
-            _admit_plan_to_store(plan_store, plan, log)
+            marker = job.get("s16_preemption") or {}
+            s16 = (regime == MigrationRegime.EMERGENCY and _active_interruption is not None
+                   and marker.get("event_id") == _active_interruption.event_id)
+            if marker and not s16:
+                return  # complete or reconcile the emergency handoff before elective work
+            if s16:
+                context.values["_cpr_lease"].assert_fresh()
+                predecessor = _s16_predecessor(plan_store, marker["plan_id"])
+                successor_id = _replan_mod.s16_successor_id(predecessor.plan_id)
+                try:
+                    existing = plan_store.get_plan(successor_id)
+                except KeyError:
+                    existing = None
+                if existing is not None:
+                    plan = _load_s16_successor(plan_store, existing)
+                    if (plan is None or existing.get("outcome")
+                        or plan.input_snapshot_versions["s16_event_id"] != _active_interruption.event_id):
+                        return
+                else:
+                    deadline = min(
+                        as_utc(absolute_deadline), as_utc(datetime.fromisoformat(marker["deadline"])),
+                    )
+                    plan = _replan_mod.preempt_with_emergency(
+                        planner, predecessor, event_id=_active_interruption.event_id,
+                        workload_estimate=workload_estimate, policy_decision=decision,
+                        recovery_feasibility=feasibility, absolute_deadline=deadline,
+                        target_pool_id=target_pool_id,
+                    )
+                    _admit_plan_to_store(plan_store, plan, log)
+            else:
+                plan = planner.create_plan(
+                    job_id=job_id,
+                    execution_epoch=execution_epoch,
+                    regime=regime,
+                    policy_decision=decision,
+                    source_pool_id=source_pool_id,
+                    target_pool_id=target_pool_id,
+                    workload_estimate=workload_estimate,
+                    recovery_feasibility=feasibility if regime == MigrationRegime.EMERGENCY else None,
+                    stay_analysis=stay_analysis,
+                    candidate_analysis=_chosen_analysis,
+                    absolute_deadline=absolute_deadline,
+                    source_identity=job,
+                )
+                history.record_start(
+                    plan, decision, _chosen_analysis,
+                    feasibility if regime == MigrationRegime.EMERGENCY else None,
+                )
+                _admit_plan_to_store(plan_store, plan, log)
 
             def on_state_change(old, new, migration_id=plan.migration_id):
                 log.info(
@@ -1633,7 +1768,11 @@ def _execute_migration_decision(
                 context.values["execution_dispatcher"].register_coordinator(
                     job_id, executor
                 )
-            execution_state = executor.execute_plan(plan, on_state_change)
+            if s16:
+                history.record_start(plan, plan.policy_decision, None, feasibility)
+                execution_state = executor.resume_plan(plan, on_state_change)
+            else:
+                execution_state = executor.execute_plan(plan, on_state_change)
             for op in execution_state.operations:
                 duration = (
                     (op.completed_at - op.started_at).total_seconds()
@@ -1673,7 +1812,7 @@ def _execute_migration_decision(
                 # Post-fence outcomes never reach here with a signal
                 # (forward recovery owns them).
                 _signal = _replan_mod.replan_signal_for(execution_state)
-                if _signal is not None and _replan_mod.budget_remaining(
+                if not s16 and _signal is not None and _replan_mod.budget_remaining(
                     _replan_counts, plan.migration_id, _max_replans
                 ):
                     _attempt = _replan_mod.note_replan(
@@ -2304,10 +2443,8 @@ def main():
     event_dispatcher.set_reconciliation_manager(reconciliation)
 
     # Sprint 4 (section 14.3/S09): crash-recovery bootstrap - lease -> in-flight ->
-    # UNKNOWN resolution -> budget -> frontier -> sweep -> resume. Report-only:
-    # resumed plans are logged, never auto-executed (step-resume execution
-    # is deferred); halt on lease loss or unreadable stores. The report
-    # NEVER actuates by itself.
+    # UNKNOWN resolution -> budget -> frontier -> sweep. Only admitted S16
+    # successors with a verified pre-fence frontier can resume in the job loop.
     import socket as _socket
 
     from orchestrator import bootstrap as _bootstrap_mod
@@ -2413,9 +2550,9 @@ def main():
             )
         except Exception as exc:
             log.warning("Fence-uncertainty finding filing failed: %s", exc)
-    # A persisted SUCCEEDED phase may have lost its context write, and an
-    # ISSUED phase may have run. Keep the frontier inactive until receipts
-    # resolve instead of replaying external operations.
+    # Unproved frontiers stay in reconciliation. Resume independently
+    # verifies receipt and context agreement before issuing a command.
+    s16_restart_plans = _select_s16_restart_plans(_boot_report, plan_store, log)
     quarantine_restart_frontiers(_boot_report, plan_store, registry, log)
     if _boot_report["orphans"]:
         log.warning(
@@ -2552,6 +2689,7 @@ def main():
             "resource_provider": InstanceCatalog(provisioner._client),
             "readiness_evidence_provider": live_readiness,
             "initial_readiness_guard": live_readiness.require_ready,
+            "s16_restart_plans": s16_restart_plans,
             "dispatcher": dispatcher,
             "background_maintenance": background_maintenance,
             "emergency_rate_limiter": TokenBucketRateLimiter(
@@ -2604,6 +2742,7 @@ def main():
     )
     if args.migrate:
         context.values["spot_notice_queues"] = spot_notice_queues
+        spot_notice_queues.start()
         live_readiness.start()
     try:
         while True:
@@ -2642,6 +2781,8 @@ def main():
                 log.exception("Controller iteration failed")
             time.sleep(min(args.interval, 5))
     finally:
+        if spot_notice_queues is not None:
+            spot_notice_queues.close()
         live_readiness.close()
         dispatcher.close()
         background_maintenance.close()

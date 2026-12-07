@@ -65,9 +65,32 @@ This is a schema example, **not current or calibrated evidence**. Entries expire
 after 300 seconds, reject future timestamps beyond clock tolerance and reject
 invalid probabilities/horizons. Do not refresh timestamps on unchanged stale
 observations to bypass expiry. Price volatility is not converted into a risk
-estimate. Missing evidence blocks economic migration; a confirmed interruption
-still enters emergency handling. M3 must qualify the actual producer, horizon
-and calibration before savings decisions are relied on.
+estimate. When the feed is unavailable, the controller skips voluntary
+migration if the source pool has no evidence and excludes voluntary candidates
+without evidence. Proactive risk thresholds require a known probability.
+Arbitrage requires three consecutive observations at or above the configured
+savings margin by default, and missing evidence for the source or every target
+resets that streak. A confirmed interruption can still recover on a compatible,
+ready, feasible target. Placement uses a neutral reliability score for missing
+risk, without assigning an interruption probability. CP4 documents offline
+risk assumptions and sensitivity. CP6 measures actual interruption outcomes.
+
+## Checkpoint economics evidence
+
+For elective migrations, supply `checkpoint_economics` in `config/runtime.yaml`.
+Set `bucket_region` to the deployed checkpoint bucket region and `source` to the
+rate-card or billing evidence used. Supply `upload_usd_per_gb` keyed by worker
+source region and `download_usd_per_gb` keyed by worker destination region.
+Record each explicitly applicable zero rate. Supply
+`storage_usd_per_gb_month` and the expected `retention_seconds` under the
+deployment's retention and cleanup policy. Review these inputs whenever the
+account, regions, bucket, or pricing changes.
+
+The controller requires pricing for both legs, workload checkpoint size and
+timing, remaining runtime, and source and target interruption-risk evidence
+before recording projected savings. Emergency recovery uses its feasibility and
+ownership checks even when pricing is unavailable. Migration history records
+the selected candidate's breakdown and pricing evidence when available.
 
 ## Job lifecycle
 
@@ -147,7 +170,7 @@ cleanup, so use it only for diagnosis.
 Normal jobs use a bounded execution pool with separate emergency slots.
 Reconciliation/retention run in a separate background worker. Same-job execution
 is serialized, and emergency preemption is permitted only before fencing.
-These are scheduling mechanisms; M3/M5 establish supported scale and latency.
+These are scheduling mechanisms; CP4/CP6 establish supported scale and latency.
 
 Retention keeps the newest three durable checkpoints per lineage and only
 retires older unlocked artifacts after the 24-hour age plus 6-hour grace period.
@@ -160,3 +183,29 @@ limits require an explicit pilot policy; checkpoint GC does not delete results.
 Phase duration defaults are estimates. Qualify and publish measured timing
 overrides before making performance or savings promises. Neither this CLI nor
 local test output establishes successful native CRIU restore or live AWS savings.
+## Spot notices and controller time
+
+Enable regional EventBridge delivery by exporting the Terraform output
+`spot_event_queue_urls` as the JSON environment variable
+`SPOT_EVENT_QUEUE_URLS`, and `spot_event_account_id` as
+`SPOT_EVENT_ACCOUNT_ID` on the controller. Use `terraform output -json
+spot_event_queue_urls` and `terraform output -raw spot_event_account_id`.
+The controller consumes the queues when running with `--migrate`.
+Regional receives use 20-second long polling with a 25-second read timeout.
+Each region has an independent outstanding receive, and the controller processes
+completed receives during its normal iteration.
+Each valid notice is written to the home-region DynamoDB event ledger before
+the queue receipt is acknowledged. Pending notices are matched by region and
+instance ID, so single-job mode can safely consume a shared regional queue.
+An unmatched notice remains available across controller restarts and expires
+after 14 days. The same retention window applies to new dispatcher deduplication
+records. DynamoDB removes expired items asynchronously.
+Monitor `spot_notice_queue_error_total`, `spot_notice_queue_age_seconds`
+and the regional dead-letter queues. Review redriven messages against the
+original notice timestamp and instance ownership.
+
+Keep controller and worker UTC clocks synchronized to within two seconds of
+the time source. Local heartbeat timing uses a monotonic clock. A wall-clock
+step beyond the local tolerance fences the controller. Shared lease
+takeover waits an additional four seconds to cover opposite clock offsets.
+After a clock fault, verify synchronization before restarting the controller.

@@ -65,6 +65,8 @@ class MigrationExecutionState:
     deadline_budget_admitted: bool = False
     phase_seconds: dict[str, float] = field(default_factory=dict)
     abort_requested: bool = False
+    preemption_event_id: str | None = None
+    preemption_deadline: datetime | None = None
     replan_requested: str | None = None
     replan_context: dict = field(default_factory=dict)
     superseded_by: str | None = None
@@ -262,7 +264,8 @@ class MigrationCoordinator:
             },
             MigrationState.ABORTING: {
                 "next": MigrationState.ABORTED,
-                "cleanup_failed": MigrationState.FAILED,
+                "superseded": MigrationState.SUPERSEDED,
+                "failed": MigrationState.FAILED,
             },
             MigrationState.SUCCESS: {},
             MigrationState.ABORTED: {},
@@ -274,11 +277,141 @@ class MigrationCoordinator:
     def resume_plan(self, plan, on_state_change=None):
         if self.operation_store is None or self.plan_store is None:
             raise MigrationFailed("resume requires durable plan and operation stores")
-        self._resuming = True
+        if self.actuation_guard is not None:
+            self.actuation_guard()
+        doc = self.plan_store.get_plan(plan.plan_id)
+        from orchestrator.recovery_controller import decode_plan
+
+        stored = decode_plan(doc)
+        if stored != plan or doc.get("outcome") or stored.is_expired():
+            raise MigrationFailed("resume requires an active, unexpired stored plan")
+        job = self.registry.get(plan.job_id)
+        self._verify_resume_owner(plan, job)
+        context, completed = self._resume_frontier(plan, doc)
+        if job["state"] == "RUNNING" and completed:
+            raise MigrationFailed("resume receipts exist without an active registry owner")
+        self._resume_context = context
+        self._resume_completed = completed
         try:
             return self.execute_plan(plan, on_state_change)
         finally:
-            self._resuming = False
+            self._resume_context = None
+            self._resume_completed = set()
+
+    def _verify_resume_owner(self, plan, job):
+        active = job.get("active_migration_id")
+        marker = job.get("s16_preemption") or {}
+        unclaimed = (
+            job["state"] == "RUNNING" and active is None
+            and marker.get("plan_id") == plan.supersedes_plan_id
+            and marker.get("event_id") == plan.input_snapshot_versions.get("s16_event_id")
+            and bool(marker.get("event_id"))
+            and bool(marker.get("deadline"))
+            and plan.absolute_deadline is not None
+            and as_utc(plan.absolute_deadline) <= as_utc(datetime.fromisoformat(marker["deadline"]))
+        )
+        if (
+            not (unclaimed or job["state"] == "MIGRATING" and active == plan.migration_id)
+            or job["execution_epoch"] != plan.execution_epoch
+            or job.get("cancel_requested")
+            or not plan.source_instance_id or not plan.source_process_start or not plan.pid
+            or not plan.source_host or not plan.source_region
+            or (plan.source_instance_id, plan.pid, plan.source_process_start, plan.source_host, plan.source_region)
+            != tuple(job.get(key) for key in ("instance_id", "pid", "process_start", "public_ip", "region"))
+        ):
+            raise MigrationFailed("resume source identity or registry ownership mismatch")
+
+    def _resume_frontier(self, plan, doc):
+        context = doc.get("execution_context") or {}
+        if (context.get("fencing_confirmed") or context.get("rollback_verified")
+            or context.get("expected_epoch", plan.execution_epoch) != plan.execution_epoch):
+            raise MigrationFailed("resume context crossed ownership or rollback boundary")
+        steps = {step["type"]: step for step in doc["steps"]}
+        if len(steps) != len(doc["steps"]) or set(steps) != set(_STATE_STEP_TYPES.values()):
+            raise MigrationFailed("resume step journal does not match the V2 execution graph")
+        receipts = {}
+        for phase, kind in _STATE_STEP_TYPES.items():
+            step = steps[kind]
+            if phase == MigrationState.PRECHECKING:
+                if step.get("operation_id") or step["state"] not in {"PENDING", "RUNNING", "SUCCEEDED"}:
+                    raise MigrationFailed("unresolved precheck")
+                continue
+            name = phase.value.lower()
+            try:
+                receipt = self.operation_store.get_by_key(f"{plan.plan_id}:{name}")
+            except KeyError:
+                receipt = None
+            if phase in _POST_FENCE_STATES:
+                if receipt is not None or step["state"] != "PENDING" or step.get("operation_id"):
+                    raise MigrationFailed("resume would cross an issued fencing or later boundary")
+                continue
+            if receipt is None:
+                if step.get("operation_id") or step["state"] not in {"PENDING", "RUNNING"}:
+                    raise MigrationFailed(f"{kind} state has no durable operation receipt")
+                continue
+            if (
+                receipt["state"] != "SUCCEEDED"
+                or receipt["request"] != self._operation_request(plan, name)
+                or step.get("operation_id") != receipt["operation_id"]
+                or step["state"] not in {"PENDING", "RUNNING", "UNKNOWN", "SUCCEEDED"}
+            ):
+                raise MigrationFailed(f"{kind} operation is unresolved or mismatched")
+            receipts[name] = receipt.get("result")
+
+        dependencies = {
+            "persisting": {"checkpointing"},
+            "provisioning": set() if plan.is_emergency() else {"persisting"},
+            "transferring": {"persisting", "provisioning"},
+            "restoring": {"transferring"},
+        }
+        if any(not dependencies.get(name, set()).issubset(receipts) for name in receipts):
+            raise MigrationFailed("resume receipts do not form a valid dependency frontier")
+        self._verify_resume_context(plan, context, receipts)
+        return context, set(receipts)
+
+    def _verify_resume_context(self, plan, context, receipts):
+        if "checkpointing" in receipts:
+            checkpoint_id = context.get("checkpoint_id")
+            result = receipts["checkpointing"] or {}
+            if not checkpoint_id or result.get("checkpoint_id") != checkpoint_id:
+                raise MigrationFailed("resume checkpoint identity is unproven")
+            checkpoint = self.checkpoint_store.get(checkpoint_id)
+            if (
+                checkpoint.get("deleted") or checkpoint.get("gc_claimed")
+                or checkpoint.get("job_id") != plan.job_id
+                or checkpoint.get("execution_epoch") != plan.execution_epoch
+                or plan.migration_id not in checkpoint.get("locks", [])
+                or "persisting" in receipts and (
+                    checkpoint.get("durability") not in {"DURABLE", "VALIDATED"}
+                    or checkpoint.get("integrity_verified") is not True
+                    or (receipts["persisting"] or {}).get("checkpoint_id") != checkpoint_id
+                )
+            ):
+                raise MigrationFailed("resume checkpoint lineage, lock or durability is unproven")
+        if "provisioning" in receipts:
+            result = receipts["provisioning"] or {}
+            for saved, returned in (
+                ("target_instance_id", "instance_id"), ("target_host", "public_ip"),
+                ("target_region", "region"),
+            ):
+                if not context.get(saved) or context[saved] != result.get(returned):
+                    raise MigrationFailed("resume target identity is unproven")
+            if (context.get("provisioned") is not True
+                or context["target_instance_id"] == plan.source_instance_id):
+                raise MigrationFailed("resume target provisioning context is missing")
+        elif context.get("target_instance_id") or context.get("provisioned"):
+            raise MigrationFailed("resume target context has no provisioning receipt")
+        if "restoring" in receipts:
+            result = receipts["restoring"] or {}
+            if (
+                result.get("contained") is not True or not context.get("target_pid")
+                or not context.get("target_process_start")
+                or result.get("checkpoint_id") != context.get("checkpoint_id")
+                or result.get("process_id") != context["target_pid"]
+                or str(result.get("process_start")) != context["target_process_start"]
+                or self.target_containment_probe is None
+            ):
+                raise MigrationFailed("resume restored target containment is unproven")
 
     def execute_plan(
         self,
@@ -312,9 +445,8 @@ class MigrationCoordinator:
             checkpoint_id=plan.checkpoint_id,
         )
         self._start_mono = self._monotonic()
-        if getattr(self, "_resuming", False):
-            doc = self.plan_store.get_plan(plan.plan_id)
-            context = doc.get("execution_context", {})
+        context = getattr(self, "_resume_context", None)
+        if context is not None:
             for field in (
                 "checkpoint_id",
                 "target_instance_id",
@@ -324,24 +456,16 @@ class MigrationCoordinator:
                 "target_process_start",
                 "source_snapshot",
                 "provisioned",
-                "fencing_confirmed",
-                "expected_epoch",
             ):
                 if field in context:
                     setattr(self._execution_state, field, context[field])
-            for operation in self.operation_store._docs.all():
-                if (
-                    operation["request"].get("plan_id") == plan.plan_id
-                    and operation["request"].get("step_name") == "fencing"
-                    and operation["state"] == "SUCCEEDED"
-                ):
-                    self._execution_state.fencing_confirmed = True
-                    self._execution_state.expected_epoch = plan.execution_epoch + 1
 
         logger.info(
             f"Starting migration {plan.migration_id} for job {plan.job_id} (regime: {plan.regime.value})"
         )
 
+        if context is not None and plan.is_expired():
+            raise MigrationFailed("resume plan expired before execution")
         if plan.is_expired() and not self._execution_state.fencing_confirmed:
             logger.warning(f"Plan {plan.migration_id} expired before execution")
             # Replan-viable (§25/S04): a successor with fresh evidence gets
@@ -362,16 +486,19 @@ class MigrationCoordinator:
                     logger.error("Expired-plan job-state restore failed")
             return self._execution_state
 
+        current = self.registry.get(plan.job_id) if context is not None else None
+        if current is not None:
+            if self.actuation_guard is not None:
+                self.actuation_guard()
+            self._verify_resume_owner(plan, current)
+            if current["state"] == "RUNNING":
+                self._job_transition_safe(
+                    plan, "MIGRATING", expected_version=current["version"],
+                    expected_epoch=plan.execution_epoch,
+                    active_migration_id=plan.migration_id, s16_preemption=None,
+                )
         try:
-            current = self.registry.get(plan.job_id)
-            if getattr(self, "_resuming", False):
-                if current.get("active_migration_id") not in {None, plan.migration_id}:
-                    raise MigrationFailed(
-                        "resume ownership belongs to another migration"
-                    )
-                if current["execution_epoch"] != self._execution_state.expected_epoch:
-                    raise MigrationFailed("resume execution epoch mismatch")
-            else:
+            if current is None:
                 self._job_transition_safe(
                     plan,
                     "MIGRATING",
@@ -380,6 +507,10 @@ class MigrationCoordinator:
                 )
             self._transition_to(MigrationState.PRECHECKING, on_state_change)
             self._time_phase("prechecking", self._execute_prechecking)
+            if context is not None and self._execution_state.provisioned:
+                self._acquire_pool_slot()
+            if "restoring" in getattr(self, "_resume_completed", ()):
+                self._publish_execution_context()
 
             if plan.regime == MigrationRegime.EMERGENCY:
                 self._execute_emergency_preparation(plan, on_state_change)
@@ -445,7 +576,11 @@ class MigrationCoordinator:
 
     # -- phases --
     def _time_phase(self, name, execute):
+        if name in getattr(self, "_resume_completed", ()):
+            return
         state = self._execution_state
+        if getattr(state, "preemption_event_id", None) and state.current_state not in _POST_FENCE_STATES:
+            raise MigrationSuperseded("arbitrage preempted by an interruption")
         started = self._monotonic()
         try:
             execute()
@@ -481,13 +616,24 @@ class MigrationCoordinator:
             state.fencing_confirmed,
         )
 
-    def request_preemption(self):
+    def request_preemption(self, event=None):
         state = self._execution_state
         if (
             state is not None
             and state.plan.regime != MigrationRegime.EMERGENCY
             and state.current_state not in _POST_FENCE_STATES
         ):
+            if event is not None:
+                if event.job_id != state.plan.job_id or event.execution_epoch != state.plan.execution_epoch:
+                    return
+                if state.plan.regime == MigrationRegime.ARBITRAGE:
+                    deadline = as_utc(datetime.fromisoformat(event.payload["absolute_deadline"]))
+                    if deadline <= utc_now():
+                        return
+                    if state.preemption_deadline is not None:
+                        deadline = min(deadline, state.preemption_deadline)
+                    state.preemption_deadline = deadline
+                    state.preemption_event_id = event.event_id
             state.abort_requested = True
 
     def _execute_prechecking(self):
@@ -1030,6 +1176,7 @@ class MigrationCoordinator:
             or self._state_machine.get(old_state, {}).get("retry") == new_state
             or self._state_machine.get(old_state, {}).get("abort") == new_state
             or self._state_machine.get(old_state, {}).get("failed") == new_state
+            or self._state_machine.get(old_state, {}).get("superseded") == new_state
         )
         if not valid and not (
             old_state == MigrationState.PLANNED
@@ -1062,7 +1209,8 @@ class MigrationCoordinator:
         try:
             if old_type and old_type in by_type:
                 cur = by_type[old_type].get("state", "PENDING")
-                if cur in ("RUNNING", "PENDING"):
+                recovered = cur == "UNKNOWN" and old.value.lower() in getattr(self, "_resume_completed", ())
+                if cur in ("RUNNING", "PENDING") or recovered:
                     self.plan_store.update_step_state(
                         plan_id,
                         by_type[old_type]["step_id"],
@@ -1134,6 +1282,7 @@ class MigrationCoordinator:
             "finalizing",
         ]
         pending = order[order.index(phase) :] if phase in order else order
+        pending = [name for name in pending if name not in getattr(self, "_resume_completed", ())]
         remaining_work = sum(durations.get(name, 0) or 0 for name in pending)
         if (
             plan.regime == MigrationRegime.EMERGENCY
@@ -1142,7 +1291,7 @@ class MigrationCoordinator:
         ):
             remaining_work -= min(
                 (durations.get("checkpointing", 0) or 0)
-                + (durations.get("persisting", 0) or 0),
+                + ((durations.get("persisting", 0) or 0) if "persisting" in pending else 0),
                 durations.get("provisioning", 0) or 0,
             )
         required = remaining_work + plan.safety_margin_seconds
@@ -1166,10 +1315,13 @@ class MigrationCoordinator:
 
     def _final_gate(self, plan: MigrationPlan, step: str):
         """Last check before an irreversible step: expiry + deadline + epoch."""
+        preemption = getattr(self._execution_state, "preemption_event_id", None)
         if (
-            self._execution_state.abort_requested
+            (self._execution_state.abort_requested or preemption)
             and not self._execution_state.fencing_confirmed
         ):
+            if preemption:
+                raise MigrationSuperseded("arbitrage preempted by an interruption")
             raise MigrationAborted("arbitrage preempted by an interruption")
         if not self._execution_state.fencing_confirmed and (
             self._get_job(plan.job_id) or {}
@@ -1548,15 +1700,7 @@ class MigrationCoordinator:
             self.plan_store.get_plan(plan.plan_id)
             journal = self.operation_store.begin(
                 f"{plan.plan_id}:{step_name}",
-                {
-                    "plan_id": plan.plan_id,
-                    "job_id": plan.job_id,
-                    "step_name": step_name,
-                    "execution_epoch": plan.execution_epoch,
-                    "target_pool_id": plan.target_pool_id,
-                    "source_host": plan.source_host,
-                    "source_pid": plan.pid,
-                },
+                self._operation_request(plan, step_name),
             )
             op_id = journal["operation_id"]
             if not journal.get("newly_issued"):
@@ -1581,6 +1725,14 @@ class MigrationCoordinator:
                 )
             )
         return op_id
+
+    @staticmethod
+    def _operation_request(plan, step_name):
+        return {
+            "plan_id": plan.plan_id, "job_id": plan.job_id, "step_name": step_name,
+            "execution_epoch": plan.execution_epoch, "target_pool_id": plan.target_pool_id,
+            "source_host": plan.source_host, "source_pid": plan.pid,
+        }
 
     def _complete_operation(self, operation_id: str, result: Any):
         if self.operation_store is not None:
@@ -1714,6 +1866,9 @@ class MigrationCoordinator:
             return
         state.superseded_by = reason
         self._transition_to(MigrationState.ABORTING)
+        if state.preemption_event_id:
+            self._prepare_s16_successor()
+            return
         cleanup_ok = True
         try:
             cleanup = getattr(self.cleanup_executor, "cleanup_migration", None)
@@ -1748,6 +1903,58 @@ class MigrationCoordinator:
                 pass
             self._transition_to(MigrationState.FAILED)
         self._release_pool_slot()
+
+    def _prepare_s16_successor(self):
+        state = self._execution_state
+        plan = state.plan
+        current = None
+        try:
+            self.actuation_guard()
+            current = self.registry.get(plan.job_id)
+            self._verify_resume_owner(plan, current)
+            if any(op.status != "SUCCEEDED" for op in state.operations):
+                raise MigrationFailed("preemption has unresolved operation effects")
+            if state.target_instance_id:
+                if state.target_instance_id == plan.source_instance_id or not state.target_region:
+                    raise MigrationFailed("preemption target identity is ambiguous")
+                self.provisioner.terminate_owned(
+                    state.target_instance_id, state.target_region, plan.job_id,
+                )
+            self.actuation_guard()
+            self.rollback_source(plan)
+            self.actuation_guard()
+            if state.checkpoint_id and self.checkpoint_store is not None:
+                self.checkpoint_store.unlock(state.checkpoint_id, plan.migration_id)
+            state.rollback_verified = True
+            self._release_pool_slot()
+            self.plan_store.mark_plan_outcome(plan.plan_id, "SUPERSEDED")
+            self.actuation_guard()
+            current = self.registry.get(plan.job_id)
+            self._verify_resume_owner(plan, current)
+            self._job_transition_safe(
+                plan, "RUNNING", expected_version=current["version"],
+                expected_epoch=plan.execution_epoch, clear_active_migration=True,
+                s16_preemption={
+                    "plan_id": plan.plan_id, "event_id": state.preemption_event_id,
+                    "deadline": state.preemption_deadline.isoformat(),
+                },
+            )
+            self._transition_to(MigrationState.SUPERSEDED)
+        except Exception:
+            logger.exception("Emergency supersession could not prove safe source handoff")
+            try:
+                self.actuation_guard()
+                current = self.registry.get(plan.job_id)
+                if (current.get("active_migration_id") == plan.migration_id
+                    and current["execution_epoch"] == plan.execution_epoch
+                    and current["state"] == "MIGRATING"):
+                    self._job_transition_safe(
+                        plan, "RECONCILIATION_REQUIRED", expected_version=current["version"],
+                        expected_epoch=plan.execution_epoch,
+                    )
+            except Exception:
+                logger.exception("Supersession quarantine remains unresolved")
+            self._transition_to(MigrationState.FAILED)
 
     def _handle_failure(self, reason: str):
         state = self._execution_state

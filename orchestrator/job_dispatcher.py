@@ -36,11 +36,15 @@ class JobDispatcher:
         with self._lock:
             self._coordinators[job_id] = coordinator
 
-    def submit(self, job_id, function, emergency=False):
+    def submit(self, job_id, function, emergency=False, interruption=None):
         with self._lock:
             if job_id in self._active:
                 if emergency and job_id in self._coordinators:
-                    self._coordinators[job_id].request_preemption()
+                    coordinator = self._coordinators[job_id]
+                    if interruption is None:
+                        coordinator.request_preemption()
+                    else:
+                        coordinator.request_preemption(interruption)
                 return False
             if not self._slots[emergency].acquire(blocking=False):
                 return False

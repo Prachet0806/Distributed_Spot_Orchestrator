@@ -273,7 +273,11 @@ class ControlPlaneLease:
 
     def assert_fresh(self):
         with self._lock:
-            doc = self.store.get(self.lease_id)
+            try:
+                doc = self.store.get(self.lease_id) if self.is_holder() else None
+            except Exception:
+                self._holder = False
+                raise
             if (
                 not self.is_holder()
                 or not doc

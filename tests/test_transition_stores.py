@@ -235,6 +235,7 @@ def test_durable_event_ledger_sets_numeric_ttl_and_reads_retries_consistently(aw
         ledger.mark_failed("event", "consumer", "retryable")
         assert ledger.record_and_check("event", "consumer") is True
         observed_table.get_item.assert_called_once_with(Key=key, ConsistentRead=True)
+        assert ledger.record_and_check("event", "consumer") is False
         ledger.mark_completed("event", "consumer")
         assert ledger.record_and_check("event", "consumer") is False
         assert table.get_item(Key=key)["Item"]["expires_at"] == row["expires_at"]
