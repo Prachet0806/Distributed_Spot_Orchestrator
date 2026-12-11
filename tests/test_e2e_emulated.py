@@ -1,7 +1,7 @@
 """Phase 6c: emulated V2 end-to-end — observe→decide→plan→execute→audit."""
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from orchestrator.candidate_compatibility import CompatibilityEngine
 from orchestrator.candidate_pool import (
@@ -117,24 +117,29 @@ def test_emulated_arbitrage_migration_end_to_end(tmp_path):
     job = registry.get("job-1")
 
     # -- observe / estimate (real) --
+    # ADR-025: arbitrage needs a measured rate, so feed a progress history
+    # (three heartbeats over ten minutes) rather than a single snapshot.
     estimator = WorkloadEstimator(EstimatorConfig())
-    estimate = estimator.estimate(
-        "job-1",
-        0,
-        "long",
-        WorkloadObservation(
-            job_id="job-1",
-            execution_epoch=0,
-            progress=0.5,
-            checkpoint_size_bytes=1024,
-            checkpoint_duration_seconds=1.0,
-            cpu_utilization=0.5,
-            memory_utilization=0.5,
-            observed_at=datetime.utcnow(),
-            observation_confidence=0.9,
-        ),
-    )
+    started = datetime.now(timezone.utc) - timedelta(minutes=10)
+    for minutes, progress in ((0, 0.40), (5, 0.45), (10, 0.50)):
+        estimate = estimator.estimate(
+            "job-1",
+            0,
+            "long",
+            WorkloadObservation(
+                job_id="job-1",
+                execution_epoch=0,
+                progress=progress,
+                checkpoint_size_bytes=1024,
+                checkpoint_duration_seconds=1.0,
+                cpu_utilization=0.5,
+                memory_utilization=0.5,
+                observed_at=started + timedelta(minutes=minutes),
+                observation_confidence=0.9,
+            ),
+        )
     assert (estimate.remaining_runtime_seconds or 0) > 0
+    assert estimate.remaining_runtime_basis == "measured_rate"
 
     # -- compatibility / readiness (real engines) --
     requirements = WorkloadRequirements(

@@ -716,13 +716,13 @@ def test_health_http_status_tracks_readiness():
     "scenario", [
         "arbitrage", "queued-interruption", "expired-notice", "rebalance",
         "aborted", "missing-pricing", "missing-risk", "emergency-without-price",
-        "emergency-without-risk",
+        "emergency-without-risk", "cached-price-streak",
     ]
 )
 def test_production_iteration_routes_notices_and_records_canonical_plan(scenario):
-    from orchestrator.local_runtime import create_context
-    from orchestrator.main import run_iteration
     from orchestrator.control_plane_lease import ControlPlaneLease, LeaseStore
+    from orchestrator.local_runtime import create_context
+    from orchestrator.main import PRICE_CACHE_TTL, run_iteration
 
     registry, job = job_fixture()
     registry.transition(
@@ -732,6 +732,7 @@ def test_production_iteration_routes_notices_and_records_canonical_plan(scenario
         expected_epoch=0,
         workload_type="long",
         progress=0.1,
+        progress_observed_at=datetime.now(timezone.utc).isoformat(),
         observation_confidence=0.9,
         checkpoint_duration_seconds=1,
         checkpoint_size_bytes=1024,
@@ -798,6 +799,22 @@ def test_production_iteration_routes_notices_and_records_canonical_plan(scenario
     }
     if scenario in {"missing-pricing", "emergency-without-price"}:
         context.values["cfg"]["raw"] = {}
+    # ADR-025: arbitrage needs measured remaining work, so the controller's
+    # estimator has already seen two earlier heartbeats for this execution.
+    from orchestrator.workload_estimator import WorkloadObservation
+
+    now = datetime.now(timezone.utc)
+    for minutes, progress in ((10, 0.02), (5, 0.06)):
+        context.values["estimator"].estimate(
+            "j", 0, "long",
+            WorkloadObservation(
+                job_id="j", execution_epoch=0, progress=progress,
+                checkpoint_size_bytes=1024, checkpoint_duration_seconds=1,
+                cpu_utilization=None, memory_utilization=None,
+                observed_at=now - timedelta(minutes=minutes),
+                observation_confidence=0.9,
+            ),
+        )
     dispatcher = None
     emergencies = {"queued-interruption", "emergency-without-price", "emergency-without-risk"}
     if scenario in emergencies | {"expired-notice", "rebalance"}:
@@ -823,8 +840,39 @@ def test_production_iteration_routes_notices_and_records_canonical_plan(scenario
         dispatcher = JobDispatcher()
         dispatcher.submit = Mock(wraps=dispatcher.submit)
         context.values["dispatcher"] = dispatcher
+    if scenario == "cached-price-streak":
+        dispatcher = JobDispatcher()
+        dispatcher.submit = Mock(wraps=dispatcher.submit)
+        context.values["dispatcher"] = dispatcher
+        context.values["policy"].arbitrage.config.min_favorable_observations = 3
+        watcher = context.values["watcher"]
+        watcher.poll = Mock(wraps=watcher.poll)
+        clock = [now.timestamp()]
+        context.wall_clock = lambda: clock[0]
+
+        def run_tick():
+            assert run_iteration(context)
+            pending = dispatcher._active.get("j")
+            if pending is not None:
+                pending.result(timeout=5)
+            assert not dispatcher.errors
+
     try:
-        assert run_iteration(context)
+        if scenario == "cached-price-streak":
+            for _ in range(3):
+                run_tick()
+                clock[0] += 5
+            assert watcher.poll.call_count == 1
+            assert context.values["favorable_streaks"]["j"] == 1
+            executor.execute_plan.assert_not_called()
+            for expected in (2, 3):
+                clock[0] += PRICE_CACHE_TTL + 1
+                run_tick()
+                assert watcher.poll.call_count == expected
+                assert context.values["favorable_streaks"]["j"] == expected
+                assert executor.execute_plan.call_count == int(expected == 3)
+        else:
+            assert run_iteration(context)
     finally:
         if dispatcher:
             dispatcher.close()
@@ -862,7 +910,9 @@ def test_production_iteration_routes_notices_and_records_canonical_plan(scenario
         assert record.cost_analysis == {}
         return
     assert record.cost_analysis["expected_savings"] > 0
-    assert record.cost_analysis["completion_time_delta"] >= 335
+    # All phase overhead except provisioning, which overlaps the running source (O1);
+    # transfer time now follows checkpoint size (ADR-026), so only fixed phases count.
+    assert record.cost_analysis["completion_time_delta"] >= 155
     assert record.cost_analysis["checkpoint_storage_cost"] > 0
     assert record.cost_analysis["input_evidence"]["target_region"] == "us-east-1"
     assert record.cost_analysis["input_evidence"]["upload_transfer_cost_per_gb"] == 0.02

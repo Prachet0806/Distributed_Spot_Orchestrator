@@ -34,6 +34,26 @@ class RestoreResult:
     outcome: str = "SUCCEEDED"  # SUCCEEDED | FAILED | PARTIAL_RESTORE | UNKNOWN
 
 
+STANDBY_PREFIX = "chk-standby-"
+
+
+def standby_checkpoint(checkpoint_store, job_id, execution_epoch):
+    """O3: the durable keep-running checkpoint taken for this epoch, else None."""
+    try:
+        doc = checkpoint_store.latest_durable(job_id)
+    except Exception:
+        return None
+    if (
+        isinstance(doc, dict)
+        and str(doc.get("checkpoint_id", "")).startswith(STANDBY_PREFIX)
+        and doc.get("job_id", job_id) == job_id
+        and doc.get("execution_epoch") == execution_epoch
+        and doc.get("integrity_verified") is True
+    ):
+        return doc
+    return None
+
+
 class CheckpointManager:
     """Owns checkpoint lifecycle: dump → persist → restore.
 
@@ -59,6 +79,9 @@ class CheckpointManager:
         self.checkpoint_store = checkpoint_store
         self.status_provider = status_provider
         self._checkpoints: dict[str, CheckpointResult] = {}
+        # Local dumps still being read elsewhere (O8 prestage): persist leaves
+        # them for the reader to clean up.
+        self.pinned_local: set[str] = set()
 
     # -- new explicit API --
     def dump(
@@ -69,6 +92,7 @@ class CheckpointManager:
         timeout: float = 300.0,
         execution_epoch: int = 0,
         operation_id=None,
+        leave_running: bool = False,
     ) -> CheckpointResult:
         if self.dump_handler is None:
             raise RuntimeError(
@@ -76,12 +100,14 @@ class CheckpointManager:
                 f"for job {job_id}"
             )
         started = time.monotonic()
+        extra = {"leave_running": True} if leave_running else {}
         result = self.dump_handler(
             job_id=job_id,
             pid=pid,
             host=host,
             timeout=timeout,
             operation_id=operation_id,
+            **extra,
         )
         result.duration_seconds = time.monotonic() - started
         result.status = "LOCAL"
@@ -142,7 +168,8 @@ class CheckpointManager:
             )
         result.status = "DURABLE"
         self._record_store(result, durability="DURABLE")
-        self.cleanup_local(result.checkpoint_id)
+        if result.checkpoint_id not in self.pinned_local:
+            self.cleanup_local(result.checkpoint_id)
         return result
 
     def restore(

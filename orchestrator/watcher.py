@@ -1,14 +1,50 @@
 # orchestrator/watcher.py
 import logging
+import math
 import statistics
 import time
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import boto3
 
-from orchestrator.constants import DEFAULT_SPOT_PRICE_SAMPLES, MAX_PRICE_HISTORY
+from orchestrator.constants import MAX_PRICE_HISTORY
 
 logger = logging.getLogger(__name__)
+
+
+def usable_price(entry):
+    """The entry's price when it is real evidence, else None.
+
+    A poll error, a missing value, or a non-finite or non-positive price is
+    not evidence; callers must not substitute a default.
+    """
+    if not isinstance(entry, dict) or entry.get("error"):
+        return None
+    price = entry.get("price")
+    if isinstance(price, bool) or not isinstance(price, (int, float)):
+        return None
+    return float(price) if math.isfinite(price) and price > 0 else None
+
+
+def pool_price(entry, instance_type, zone="", pick=max):
+    """Price of one pool (region entry, instance type, availability zone).
+
+    O8: prices differ per AZ. A known zone uses its own price; an unknown
+    zone takes ``pick`` over the type's zones (max for a target that may
+    launch in any of them, min for a source), so savings are not overstated.
+    Entries without per-type data (older watchers) use the region headline.
+    """
+    if not isinstance(entry, dict) or entry.get("error"):
+        return None
+    types = entry.get("types")
+    if not isinstance(types, dict):
+        return usable_price(entry)
+    zones = (types.get(instance_type) or {}).get("zones") or {}
+    if zone:
+        return usable_price({"price": zones.get(zone)})
+    values = [p for p in (usable_price({"price": v}) for v in zones.values()) if p]
+    return pick(values) if values else None
 
 
 class SpotPriceWatcher:
@@ -29,6 +65,8 @@ class SpotPriceWatcher:
         """
         self.regions = regions
         self.instance_type = instance_type
+        # O6: extra instance types to price (the registered pools' types).
+        self.types_provider = None
         self.risk_provider = risk_provider
         self.history = {r: [] for r in regions}
 
@@ -63,11 +101,13 @@ class SpotPriceWatcher:
                     results[region] = future.result()
                 except Exception as e:
                     logger.error(f"Failed to poll {region}: {e}")
+                    # Fail closed: no substitute price. A stale or sentinel
+                    # value here once made the source look expensive (999.0)
+                    # and could trigger an economic migration. Consumers skip
+                    # entries whose price is None.
                     results[region] = {
-                        "price": self.history[region][-1]
-                        if self.history[region]
-                        else 999.0,
-                        "volatility": 0.0,
+                        "price": None,
+                        "volatility": None,
                         "timestamp": time.time(),
                         "error": str(e),
                     }
@@ -85,17 +125,37 @@ class SpotPriceWatcher:
             Dict with price, volatility, and timestamp
         """
         ec2 = self.clients[region]  # Use cached client
+        instance_types = {self.instance_type}
+        if self.types_provider is not None:
+            try:
+                instance_types |= set(self.types_provider())
+            except Exception as exc:
+                logger.warning("Pool instance types unavailable: %s", exc)
 
+        # StartTime=EndTime=now returns the current price of every
+        # (instance type, AZ) pair in one call.
+        now = datetime.now(timezone.utc)
         prices = ec2.describe_spot_price_history(
-            InstanceTypes=[self.instance_type],
+            InstanceTypes=sorted(instance_types),
             ProductDescriptions=["Linux/UNIX"],
-            MaxResults=DEFAULT_SPOT_PRICE_SAMPLES,
+            StartTime=now,
+            EndTime=now,
         )["SpotPriceHistory"]
 
-        if not prices:
+        types = {}
+        for row in prices:
+            itype = row.get("InstanceType", self.instance_type)
+            zone = row.get("AvailabilityZone", "")
+            zones = types.setdefault(itype, {"zones": {}})["zones"]
+            zones.setdefault(zone, float(row["SpotPrice"]))  # newest row first
+        primary = (types.get(self.instance_type) or {}).get("zones")
+        if not primary:
             raise RuntimeError(f"No price data available for {region}")
+        if self.risk_provider:
+            for itype, data in types.items():
+                data.update(self.risk_provider(region, itype))
 
-        latest = float(prices[0]["SpotPrice"])
+        latest = max(primary.values())
 
         self.history[region].append(latest)
         if len(self.history[region]) > MAX_PRICE_HISTORY:
@@ -108,12 +168,13 @@ class SpotPriceWatcher:
             else 0.0
         )
 
-        risk = (
-            self.risk_provider(region, self.instance_type) if self.risk_provider else {}
-        )
+        risk = {
+            k: v for k, v in types[self.instance_type].items() if k != "zones"
+        }
         return {
             "price": latest,
             "volatility": volatility,
             "timestamp": time.time(),
+            "types": types,
             **risk,
         }

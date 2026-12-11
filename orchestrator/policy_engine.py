@@ -1,6 +1,7 @@
+import math
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 
 from orchestrator.candidate_compatibility import CompatibilityAssessment
@@ -35,6 +36,12 @@ class ArbitragePolicyConfig:
     medium_runtime_seconds: float = 3600.0
     medium_net_benefit_multiplier: float = 2.0
     medium_required_savings_fraction: float = 0.20
+    # ADR-025 remaining-work gate: arbitrage needs a measured, fresh,
+    # confident estimate; economics then use its conservative horizon.
+    min_remaining_work_observations: int = 3
+    min_remaining_work_window_seconds: float = 120.0
+    min_remaining_work_confidence: float = 0.5
+    max_remaining_work_age_seconds: float = 300.0
     workload_thresholds: dict[str, float] = None
     policy_version: str = "v3"
 
@@ -83,9 +90,87 @@ class PolicyDecision:
             self.decision_id = f"dec-{uuid.uuid4().hex[:12]}"
 
 
+# Worker and controller clocks may disagree by the ingestion skew margin
+# (v2_baseline execution.ingestion_skew_margin_seconds), so a progress
+# timestamp up to this far "in the future" is still fresh.
+CLOCK_SKEW_ALLOWANCE_SECONDS = 5.0
+
+
+def _as_utc(value):
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
 class ArbitragePolicy:
     def __init__(self, config: ArbitragePolicyConfig = None):
         self.config = config or ArbitragePolicyConfig()
+
+    def _defer(self, reason, metadata):
+        return PolicyDecision(
+            decision=Decision.DEFER,
+            regime=MigrationRegime.ARBITRAGE,
+            reason=reason,
+            target_candidate_id=None,
+            confidence=0.9,
+            metadata=metadata,
+            policy_version=self.config.policy_version,
+        )
+
+    def remaining_work_evidence(self, estimate: WorkloadEstimate):
+        """ADR-025 evidence check. Returns (refusal or None, horizon, evidence).
+
+        The horizon is the conservative remaining runtime: the estimator's
+        lower bound when present, never more than the point estimate.
+        """
+        cfg = self.config
+        remaining = estimate.remaining_runtime_seconds
+        lower = estimate.remaining_runtime_lower_bound_seconds
+        observed = _as_utc(estimate.observed_at)
+        estimated = _as_utc(estimate.estimated_at)
+        age = (
+            (estimated - observed).total_seconds()
+            if observed is not None and estimated is not None
+            else None
+        )
+        evidence = {
+            "remaining_runtime_seconds": remaining,
+            "remaining_runtime_lower_bound_seconds": lower,
+            "remaining_runtime_basis": estimate.remaining_runtime_basis,
+            "rate_observation_count": estimate.rate_observation_count,
+            "rate_window_seconds": estimate.rate_window_seconds,
+            "prediction_confidence": estimate.prediction_confidence,
+            "estimate_age_seconds": age,
+        }
+        if (
+            remaining is None
+            or not math.isfinite(remaining)
+            or remaining <= 0
+        ):
+            return self._defer("remaining_work_unknown", evidence), None, evidence
+        if (
+            estimate.remaining_runtime_basis != "measured_rate"
+            or estimate.rate_observation_count < cfg.min_remaining_work_observations
+            or estimate.rate_window_seconds < cfg.min_remaining_work_window_seconds
+        ):
+            evidence["required_observations"] = cfg.min_remaining_work_observations
+            evidence["required_window_seconds"] = cfg.min_remaining_work_window_seconds
+            return self._defer("remaining_work_unmeasured", evidence), None, evidence
+        if (estimate.prediction_confidence or 0.0) < cfg.min_remaining_work_confidence:
+            evidence["required_confidence"] = cfg.min_remaining_work_confidence
+            return self._defer("remaining_work_low_confidence", evidence), None, evidence
+        if (
+            age is None
+            or age < -CLOCK_SKEW_ALLOWANCE_SECONDS
+            or age > cfg.max_remaining_work_age_seconds
+        ):
+            evidence["max_age_seconds"] = cfg.max_remaining_work_age_seconds
+            return self._defer("remaining_work_stale", evidence), None, evidence
+        horizon = remaining
+        if lower is not None and math.isfinite(lower) and lower > 0:
+            horizon = min(horizon, lower)
+        evidence["horizon_seconds"] = horizon
+        return None, horizon, evidence
 
     def savings_threshold(self, workload_type: str) -> float:
         return max(
@@ -115,21 +200,28 @@ class ArbitragePolicy:
                 policy_version=self.config.policy_version,
             )
 
-        best = min(
-            candidate_analyses, key=lambda x: x.cost_breakdown.expected_total_cost
-        )
+        # The controller passes candidates in placement order (ADR-009);
+        # placement keeps target authority, so judge its top choice rather
+        # than re-ranking by cost here.
+        best = candidate_analyses[0]
         workload_type = job_context.get("workload_type", "medium").lower()
-        remaining = workload_estimate.remaining_runtime_seconds or 0
 
-        # ADR-007 short-job bands.
-        if remaining and remaining < self.config.short_runtime_seconds:
+        # ADR-025: estimate remaining work before any economic trigger.
+        refusal, remaining, work_evidence = self.remaining_work_evidence(
+            workload_estimate
+        )
+        if refusal is not None:
+            return refusal
+
+        # ADR-007 short-job bands, on the conservative horizon.
+        if remaining < self.config.short_runtime_seconds:
             return PolicyDecision(
                 decision=Decision.STAY,
                 regime=MigrationRegime.ARBITRAGE,
                 reason="short_job_no_arbitrage",
                 target_candidate_id=None,
                 confidence=0.9,
-                metadata={"remaining_runtime_seconds": remaining},
+                metadata={"remaining_runtime_seconds": remaining, **work_evidence},
                 policy_version=self.config.policy_version,
             )
         if workload_type == "short":
@@ -150,7 +242,7 @@ class ArbitragePolicy:
         )
 
         completion_overhead = best.cost_breakdown.completion_time_delta_seconds / max(
-            remaining or 1, 1
+            remaining, 1
         )
 
         # 20% hard ceiling (ADR-006).
@@ -170,18 +262,14 @@ class ArbitragePolicy:
 
         # ADR-007 MEDIUM band: net_benefit >= max(2*migration_cost, 20%*remaining_savings).
         if (
-            remaining
-            and self.config.short_runtime_seconds
+            self.config.short_runtime_seconds
             <= remaining
             < self.config.medium_runtime_seconds
         ):
             migration_cost = best.cost_breakdown.total_migration_cost
+            # Savings before migration cost, over the same horizon (ADR-026).
             remaining_savings = max(
-                stay_analysis.cost_breakdown.expected_total_cost
-                - best.cost_breakdown.candidate_cost_per_hour * (remaining / 3600)
-                if hasattr(best.cost_breakdown, "candidate_cost_per_hour")
-                else 0.0,
-                0.0,
+                best.cost_breakdown.expected_savings + migration_cost, 0.0
             )
             net_benefit = best.cost_breakdown.expected_savings
             required = max(
@@ -263,6 +351,7 @@ class ArbitragePolicy:
                         "savings_ratio": savings_ratio,
                         "completion_overhead_ratio": completion_overhead,
                         "threshold": threshold,
+                        "remaining_work": work_evidence,
                     },
                     policy_version=self.config.policy_version,
                 )
@@ -359,7 +448,7 @@ class ProactivePolicy:
                 metadata={},
             )
 
-        best = min(ready_analyses, key=lambda x: x.cost_breakdown.expected_total_cost)
+        best = ready_analyses[0]  # placement order, as for arbitrage
 
         return PolicyDecision(
             decision=Decision.MIGRATE,

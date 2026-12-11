@@ -1,12 +1,16 @@
 """Explicit staging and activation primitives over authenticated worker transport."""
 
 import json
+import logging
 import re
 import shlex
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
 
 
 class WorkerExecution:
@@ -206,6 +210,7 @@ class CheckpointDataPath:
     ):
         self.transport_for, self.storage = transport_for, storage
         self.checkpoint_store, self.workspace = checkpoint_store, workspace
+        self._prestaged = {}
 
     def download_to_worker(self, checkpoint_id, host, operation_id=None):
         if not operation_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", operation_id):
@@ -222,14 +227,16 @@ class CheckpointDataPath:
         )
         if prepared.get("state") == "SUCCEEDED":
             return prepared["result"] | {"checkpoint_id": checkpoint_id}
+        parent = self.workspace + "/checkpoints"
+        staging = parent + f"/.{checkpoint_id}.{operation_id}.staging"
         with tempfile.TemporaryDirectory(prefix="checkpoint-stage-") as temp:
-            local = Path(temp) / "images"
-            manifest = self.storage.download(
-                checkpoint_id, dst=str(local), expected_checksum=doc["checksum"]
-            )
-            parent = self.workspace + "/checkpoints"
-            staging = parent + f"/.{checkpoint_id}.{operation_id}.staging"
-            transport.send_directory(local, staging)
+            manifest = self._claim_prestaged(transport, checkpoint_id, host, staging, doc)
+            if manifest is None:
+                local = Path(temp) / "images"
+                manifest = self.storage.download(
+                    checkpoint_id, dst=str(local), expected_checksum=doc["checksum"]
+                )
+                transport.send_directory(local, staging)
             manifest_file = Path(temp) / "manifest.json"
             manifest_file.write_text(json.dumps(manifest))
             remote_manifest = staging + "/manifest.json"
@@ -240,6 +247,37 @@ class CheckpointDataPath:
         if committed.get("state") != "SUCCEEDED":
             raise RuntimeError("target checkpoint transfer was not committed")
         return committed["result"] | {"checkpoint_id": checkpoint_id}
+
+    def _prestage_path(self, checkpoint_id):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", checkpoint_id or ""):
+            raise ValueError("unsafe checkpoint id")
+        return self.workspace + f"/checkpoints/.{checkpoint_id}.prestage"
+
+    def prestage(self, checkpoint_id, local_path, host):
+        """O8: copy the controller's local dump to the target before it is durable."""
+        remote = self._prestage_path(checkpoint_id)
+        transport = self.transport_for(host)
+        if transport.run_command(f"rm -rf {shlex.quote(remote)}", timeout=30)["returncode"]:
+            raise RuntimeError("could not clear the prestage directory")
+        transport.send_directory(Path(local_path), remote)
+        self._prestaged[checkpoint_id] = (host, remote)
+
+    def _claim_prestaged(self, transport, checkpoint_id, host, staging, doc):
+        """Move a prestaged dump into staging; None means download from storage."""
+        prestaged_host, remote = self._prestaged.pop(checkpoint_id, (None, None))
+        if prestaged_host != host or not hasattr(self.storage, "manifest"):
+            return None
+        try:
+            manifest = self.storage.manifest(checkpoint_id)
+            if manifest.get("artifact", {}).get("sha256") != doc["checksum"]:
+                return None
+            moved = transport.run_command(
+                f"mv {shlex.quote(remote)} {shlex.quote(staging)}", timeout=30
+            )
+            return manifest if moved.get("returncode") == 0 else None
+        except Exception as exc:
+            logger.warning("Prestaged checkpoint unusable; downloading: %s", exc)
+            return None
 
     def get_operation_status(self, operation_id, *, checkpoint_id=None, host=None):
         if not checkpoint_id or not host:

@@ -1,10 +1,25 @@
 from common_time import utc_now
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
+
+# WorkloadObservation.source for progress that arrived without the worker's
+# observed_at; such observations never contribute to a measured rate.
+UNTIMESTAMPED_SOURCE = "untimestamped"
+# Recent observations behind the measured rate and its lower bound.
+RATE_WINDOW_OBSERVATIONS = 10
+# The lower bound's fastest pace is taken over this many consecutive
+# intervals, so one short interval with a progress jump (quantized progress,
+# report jitter) cannot make the job look nearly done.
+LOWER_BOUND_SPAN_INTERVALS = 3
+
+
+def _span_rate(earlier, later):
+    elapsed = later.observed_at.timestamp() - earlier.observed_at.timestamp()
+    return (later.progress - earlier.progress) / elapsed if elapsed > 0 else None
 
 
 @dataclass
@@ -35,6 +50,13 @@ class WorkloadEstimate:
     estimator_version: str
     model_version: str
     observation_snapshot_version: str
+    # Remaining-work evidence for the arbitrage gate (ADR-025). Defaults
+    # describe "no measured evidence", so hand-built estimates fail closed.
+    remaining_runtime_basis: str = "none"  # measured_rate | type_heuristic | none
+    remaining_runtime_lower_bound_seconds: float | None = None
+    rate_observation_count: int = 0
+    rate_window_seconds: float = 0.0
+    observed_at: datetime | None = None
 
 
 @dataclass
@@ -49,6 +71,53 @@ class WorkloadEstimator:
     def __init__(self, config: EstimatorConfig | None = None):
         self.config = config or EstimatorConfig()
         self._observation_history: dict[str, list[WorkloadObservation]] = {}
+        self._last_estimates: dict[str, WorkloadEstimate] = {}
+        # job_id -> (epoch, progress/s) measured over the epoch before the
+        # current one, to compare a restored job's pace with its own (ADR-027).
+        self._previous_epoch_rate: dict[str, tuple[int, float]] = {}
+
+    @staticmethod
+    def _mean_rate(history):
+        if len(history) < 2:
+            return None
+        elapsed = history[-1].observed_at.timestamp() - history[0].observed_at.timestamp()
+        gained = history[-1].progress - history[0].progress
+        return gained / elapsed if elapsed > 0 and gained > 0 else None
+
+    def restore_rate_ratio(self, job_id, execution_epoch, min_window_seconds=120.0):
+        """Current-epoch rate / previous-epoch rate once the current epoch
+        has min_window_seconds of measured progress; otherwise None."""
+        previous = self._previous_epoch_rate.get(job_id)
+        history = self._observation_history.get(job_id, [])
+        if (
+            previous is None or previous[0] + 1 != execution_epoch or not history
+            or history[-1].execution_epoch != execution_epoch
+            or history[-1].observed_at.timestamp() - history[0].observed_at.timestamp()
+            < min_window_seconds
+        ):
+            return None
+        rate = self._mean_rate(history)
+        return rate / previous[1] if rate else None
+
+    def _aged(self, previous: WorkloadEstimate) -> WorkloadEstimate:
+        """``previous`` re-issued now, with remaining time reduced by the wait."""
+        now = utc_now()
+        elapsed = max((now - previous.estimated_at).total_seconds(), 0.0)
+        remaining = previous.remaining_runtime_seconds - elapsed
+        lower = previous.remaining_runtime_lower_bound_seconds
+        if lower is not None:
+            lower -= elapsed
+        if remaining <= 0 or (lower is not None and lower <= 0):
+            # The job may already have finished; nothing measured remains.
+            return self._conservative_estimate(
+                previous.job_id, previous.execution_epoch, "unknown"
+            )
+        return replace(
+            previous,
+            remaining_runtime_seconds=remaining,
+            remaining_runtime_lower_bound_seconds=lower,
+            estimated_at=now,
+        )
 
     def estimate(
         self,
@@ -77,12 +146,40 @@ class WorkloadEstimator:
             and history[-1].execution_epoch == execution_epoch
             and observation.observed_at <= history[-1].observed_at
         ):
+            previous = self._last_estimates.get(job_id)
+            if (
+                previous is not None
+                and observation.observed_at == history[-1].observed_at
+                and observation.progress == history[-1].progress
+            ):
+                # Same progress report as last tick (workloads write progress
+                # less often than the controller ticks): keep the measured
+                # estimate, aged by the time since, instead of "unknown".
+                return self._aged(previous)
             return self._conservative_estimate(job_id, execution_epoch, workload_type)
-        self._record_observation(job_id, observation)
+        # An observation without a worker timestamp cannot measure a rate:
+        # recording it would pair real progress with the controller's clock.
+        timestamped = observation.source != UNTIMESTAMPED_SOURCE
+        if timestamped:
+            self._record_observation(job_id, observation)
 
         remaining_runtime = self._predict_remaining_runtime(
             workload_type, observation.progress, observation
         )
+        evidence = (
+            self._rate_evidence(job_id, observation.progress, remaining_runtime)
+            if timestamped
+            else None
+        )
+        if evidence is None:
+            evidence = {
+                "remaining_runtime_basis": (
+                    "type_heuristic" if remaining_runtime is not None else "none"
+                ),
+                "remaining_runtime_lower_bound_seconds": None,
+                "rate_observation_count": 0,
+                "rate_window_seconds": 0.0,
+            }
 
         checkpoint_size_est = self._predict_checkpoint_size(
             observation, checkpoint_history
@@ -91,7 +188,7 @@ class WorkloadEstimator:
             observation, checkpoint_history
         )
 
-        return WorkloadEstimate(
+        estimate = WorkloadEstimate(
             job_id=job_id,
             execution_epoch=execution_epoch,
             progress=observation.progress,
@@ -108,7 +205,53 @@ class WorkloadEstimator:
             estimator_version=self.config.estimator_version,
             model_version=self.config.model_version,
             observation_snapshot_version=observation.observed_at.isoformat(),
+            observed_at=observation.observed_at if timestamped else None,
+            **evidence,
         )
+        if remaining_runtime is not None and timestamped:
+            self._last_estimates[job_id] = estimate
+        else:
+            self._last_estimates.pop(job_id, None)
+        return estimate
+
+    def _rate_evidence(self, job_id, progress, remaining_runtime):
+        """Describe how ``remaining_runtime`` was measured, with a lower bound.
+
+        Returns None unless the point estimate came from measured progress
+        (two or more ordered observations in the current epoch). The lower
+        bound assumes the fastest pace seen in any recent interval continues,
+        which is the shortest plausible remaining run and therefore the
+        horizon least favourable to a migration that must pay back its cost.
+        """
+        history = self._observation_history.get(job_id, [])[-RATE_WINDOW_OBSERVATIONS:]
+        if remaining_runtime is None or len(history) < 2:
+            return None
+        last, previous = history[-1], history[-2]
+        if not (
+            last.progress > previous.progress
+            and last.observed_at.timestamp() > previous.observed_at.timestamp()
+        ):
+            # _predict_remaining_runtime fell back to the type heuristic.
+            return None
+        span = min(LOWER_BOUND_SPAN_INTERVALS, len(history) - 1)
+        rates = [
+            rate for rate in (
+                _span_rate(history[i], history[i + span])
+                for i in range(len(history) - span)
+            ) if rate is not None
+        ]
+        fastest = max(rates, default=0.0)
+        if fastest <= 0:
+            return None
+        lower = min(remaining_runtime, (1.0 - progress) / fastest)
+        return {
+            "remaining_runtime_basis": "measured_rate",
+            "remaining_runtime_lower_bound_seconds": lower,
+            "rate_observation_count": len(history),
+            "rate_window_seconds": (
+                history[-1].observed_at.timestamp() - history[0].observed_at.timestamp()
+            ),
+        }
 
     def _predict_remaining_runtime(
         self, workload_type: str, progress: float, observation: WorkloadObservation
@@ -122,17 +265,18 @@ class WorkloadEstimator:
                 workload_type, progress, observation
             )
 
-        recent = history[-2:]
-        p1, t1 = recent[0].progress, recent[0].observed_at.timestamp()
-        p2, t2 = recent[1].progress, recent[1].observed_at.timestamp()
-
-        if p2 <= p1 or t2 <= t1:
+        last, previous = history[-1], history[-2]
+        if (
+            last.progress <= previous.progress
+            or last.observed_at.timestamp() <= previous.observed_at.timestamp()
+        ):
             return self._heuristic_remaining_runtime(
                 workload_type, progress, observation
             )
 
-        rate = (p2 - p1) / (t2 - t1)
-        if rate <= 0:
+        # Mean pace over the recent window, not just the last interval.
+        rate = _span_rate(history[-RATE_WINDOW_OBSERVATIONS:][0], last)
+        if not rate or rate <= 0:
             return None
 
         remaining_progress = 1.0 - progress
@@ -209,6 +353,9 @@ class WorkloadEstimator:
     def _record_observation(self, job_id: str, observation: WorkloadObservation):
         history = self._observation_history.setdefault(job_id, [])
         if history and history[-1].execution_epoch != observation.execution_epoch:
+            rate = self._mean_rate(history)
+            if rate:
+                self._previous_epoch_rate[job_id] = (history[-1].execution_epoch, rate)
             history.clear()
         if (
             history

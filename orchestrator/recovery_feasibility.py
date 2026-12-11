@@ -5,6 +5,7 @@ from enum import Enum
 
 from orchestrator.candidate_compatibility import CompatibilityAssessment
 from orchestrator.candidate_readiness import ReadinessAssessment
+from orchestrator.deadlines import DEADLINE_BOUND_STEPS, deadline_critical_seconds
 from orchestrator.workload_estimator import WorkloadEstimate
 
 
@@ -62,7 +63,24 @@ class RecoveryFeasibilityEngine:
                 "No plan step estimates provided; critical path assumed 0s"
             )
 
-        critical_path = self._compute_critical_path(plan_steps, assumptions)
+        # Emergency step lists (named after coordinator phases) are judged on
+        # the deadline-bound steps only: see deadlines.DEADLINE_BOUND_STEPS.
+        # Other step lists keep the full critical-path sum.
+        bound = [s for s in plan_steps if s.name.lower() in DEADLINE_BOUND_STEPS]
+        if bound:
+            assumptions.append(
+                "Deadline covers prechecking, checkpointing and persisting; "
+                "later steps may finish after the source is reclaimed"
+            )
+            gated_steps = bound
+            critical_path = deadline_critical_seconds(
+                {s.name.lower(): s.estimated_seconds for s in bound}
+            )
+            if critical_path == float("inf"):
+                assumptions.append("A deadline-bound step duration is unknown")
+        else:
+            gated_steps = plan_steps
+            critical_path = self._compute_critical_path(plan_steps, assumptions)
         safety_margin = max(
             critical_path * (self.safety_margin_factor - 1.0),
             self.min_safety_margin_seconds,
@@ -87,8 +105,8 @@ class RecoveryFeasibilityEngine:
         remaining_budget = interruption_deadline_seconds
         feasible = total_required <= interruption_deadline_seconds
 
-        has_unknown = any(s.estimated_seconds is None for s in plan_steps)
-        low_confidence = any(s.confidence < 0.5 for s in plan_steps)
+        has_unknown = any(s.estimated_seconds is None for s in gated_steps)
+        low_confidence = any(s.confidence < 0.5 for s in gated_steps)
 
         if has_unknown:
             assumptions.append("One or more step durations unknown")
@@ -202,6 +220,7 @@ class RecoveryFeasibilityEngine:
 # checkpoint duration stays None so evaluate() yields
 # INSUFFICIENT_EVIDENCE (never a false FEASIBLE).
 DEFAULT_PROVISION_SECONDS = 120.0
+DEFAULT_PERSIST_SECONDS = 15.0
 DEFAULT_TRANSFER_SECONDS = 60.0
 DEFAULT_RESTORE_SECONDS = 60.0
 TRANSFER_MBPS = 50.0
@@ -318,7 +337,11 @@ def build_emergency_plan_steps(
     return [
         PlanStepDuration("prechecking", 10.0, 0.9),
         checkpoint,
-        PlanStepDuration("persisting", 15.0, 0.6),
+        PlanStepDuration(
+            "persisting",
+            float(measured.get("persisting", DEFAULT_PERSIST_SECONDS)),
+            0.6 if "persisting" not in measured else 0.8,
+        ),
         PlanStepDuration(
             "provisioning", prov_secs, 0.6 if "provisioning" not in measured else 0.8
         ),

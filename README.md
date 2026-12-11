@@ -22,23 +22,19 @@ flowchart LR
 - **Unknown outcomes are never retried blindly.** The controller queries or quarantines them. *Tradeoff: some jobs wait for an operator.*
 - **Cost logic cannot override recovery.** Observation, estimation, economics, policy, execution, and validation are separate; deadline-driven recovery outranks arbitrage.
 
-**Evidence:** CP1–CP3 passed locally, including 10/10 native Ubuntu guest CRIU migrations for one pinned workload/runtime pair. A CP4 rerun met the 20% overhead target for one fixture, but representative workload, ten-job real-effect load, risk calibration and endurance checks remain. CP5 must disposition the partial S16 pre-emption path. See the [checkpoint evidence](docs/mvp-completion-checkpoints.md). Local validation uses pytest, a service lab, and `terraform validate`.
+**Evidence:** CP1–CP3 passed locally, including 10/10 native Ubuntu guest CRIU migrations for one pinned workload/runtime pair. Local validation uses pytest, a service lab, and `terraform validate`.
 
-**Not claimed:** Exactly-once execution, billed savings, live AWS behavior, or production readiness. CP4 remains open pending representative load, risk calibration and a 24-hour soak; CP5 release freeze and CP6 live AWS acceptance are also open.
+**Not claimed:** Exactly-once execution, billed savings, live AWS behavior, or production readiness.
 
 ## Status
 
-CP1–CP3 passed locally, including 10/10 native Ubuntu guest migrations for one
-pinned workload/runtime pair. A CP4 rerun met the overhead target for that
-fixture, but representative workload/load, risk calibration and endurance checks,
-CP5 release freeze
-(including S16 disposition) and CP6 live AWS acceptance remain. AWS is the
-final MVP gate. Local evidence does
-not prove deployed IAM/KMS/EC2/S3 behavior, billed savings or production
-readiness. See the [current acceptance report](docs/cp1-cp3-local-acceptance.md),
-[completion checkpoints](docs/mvp-completion-checkpoints.md),
-[MVP roadmap](docs/mvp-and-product-roadmap.md) and
-[remediation ledger](docs/p1-p2-remediation.md).
+**Not releasable.** CP4 is open: the 64 MiB resident-state profile exceeds the
+20% completion-overhead gate, and the ten-job native dispatch, 24-hour soak and
+risk calibration have not run. CP5 release freeze (including S16 disposition)
+and CP6 live AWS acceptance follow. The
+[completion checkpoint tracker](docs/mvp-completion-checkpoints.md) is the
+single source for current score, gates and evidence; other documents link to it
+rather than restating it.
 
 ## Start here
 

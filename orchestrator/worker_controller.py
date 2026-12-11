@@ -21,6 +21,11 @@ from orchestrator.models_v2 import new_ulid_like
 
 logger = logging.getLogger(__name__)
 
+
+class WorkerControlRefused(RuntimeError):
+    """The source controller explicitly rejected the fence request."""
+
+
 # Refusal reason → reconciliation report event (inverse of the
 # worker_telemetry REFUSAL_FINDING_MAP direction: reports file findings).
 REFUSAL_REPORT_EVENTS = {
@@ -118,7 +123,7 @@ def make_controller_fence_hooks(
                 refusal_sink(dict(refusal))
             except Exception as exc:
                 logger.warning("refusal sink failed: %s", exc)
-        raise RuntimeError(
+        raise WorkerControlRefused(
             f"controller refused {action}: {refusal.get('reason')} "
             f"(op {refusal.get('operation_id')})"
         )

@@ -1,12 +1,18 @@
-from common_time import utc_now
+import math
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
+from common_time import utc_now
 from orchestrator.cost_risk_evaluator import CostAnalysis
+from orchestrator.deadlines import deadline_critical_seconds
 from orchestrator.policy_engine import MigrationRegime, PolicyDecision
-from orchestrator.recovery_feasibility import PlanStepDuration, RecoveryFeasibility
+from orchestrator.recovery_feasibility import (
+    DEFAULT_PERSIST_SECONDS as EMERGENCY_PERSIST_DEFAULT_SECONDS,
+    PlanStepDuration,
+    RecoveryFeasibility,
+)
 from orchestrator.workload_estimator import WorkloadEstimate
 
 
@@ -63,6 +69,7 @@ class MigrationPlan:
     source_instance_id: str = ""
     source_process_start: str = ""
     source_region: str = ""
+    reuse_checkpoint: bool = False
 
     def is_expired(self, now: datetime | None = None) -> bool:
         now = now or utc_now()
@@ -83,8 +90,8 @@ class MigrationPlan:
 class MigrationPlanner:
     """Builds immutable, hash-pinned migration plans.
 
-    TTLs per ADR-011: 600s arbitrage/proactive; emergency plans expire at
-    the remaining interruption deadline. Fencing is authorized on every
+    TTLs per ADR-011: 600s arbitrage/proactive; emergency plans can remain
+    valid beyond the interruption deadline. Fencing is authorized on every
     regime (ownership must move exactly once per migration).
     """
 
@@ -128,7 +135,12 @@ class MigrationPlanner:
         migration_id: str | None = None,
         source_identity: dict | None = None,
         plan_id: str | None = None,
+        reuse_checkpoint: bool = False,
     ) -> MigrationPlan:
+        if reuse_checkpoint and not (
+            regime == MigrationRegime.EMERGENCY and checkpoint_id and supersedes_plan_id
+        ):
+            raise ValueError("checkpoint reuse requires a linked emergency successor")
         hit = self._issued.get(migration_id or "")
         if hit is not None and (hit.supersedes_plan_id or "") == (
             supersedes_plan_id or ""
@@ -139,8 +151,12 @@ class MigrationPlanner:
         created_at = utc_now()
 
         if regime == MigrationRegime.EMERGENCY:
-            expires_at = absolute_deadline or (
-                created_at + timedelta(seconds=self.emergency_ttl_seconds)
+            # The deadline bounds only the deadline-bound steps (enforced by
+            # the coordinator's budget gate). Steps after the checkpoint is
+            # durable may run past it, so the plan stays valid for a further
+            # TTL instead of expiring at the provider deadline.
+            expires_at = (absolute_deadline or created_at) + timedelta(
+                seconds=self.emergency_ttl_seconds
             )
         elif regime == MigrationRegime.PROACTIVE:
             expires_at = created_at + timedelta(seconds=self.proactive_ttl_seconds)
@@ -148,10 +164,30 @@ class MigrationPlanner:
             expires_at = created_at + timedelta(seconds=self.arbitrage_ttl_seconds)
 
         steps = self._build_steps(regime, recovery_feasibility)
+        if regime == MigrationRegime.EMERGENCY:
+            # The deadline gate needs every deadline-bound estimate. Fill gaps
+            # from the workload estimate and the feasibility default for
+            # persisting; a still-unknown checkpoint duration fails closed.
+            fallback = {
+                "checkpointing": workload_estimate.checkpoint_duration_estimate_seconds,
+                "persisting": EMERGENCY_PERSIST_DEFAULT_SECONDS,
+            }
+            for step in steps:
+                if step.estimated_seconds is None and step.name in fallback:
+                    step.estimated_seconds = fallback[step.name]
         deadline = self._compute_deadline(
             regime, recovery_feasibility, workload_estimate
         )
-        critical_path = self._estimate_critical_path(steps)
+        if reuse_checkpoint:
+            critical_path = 0.0
+        elif regime == MigrationRegime.EMERGENCY:
+            critical_path = deadline_critical_seconds(
+                {s.name: s.estimated_seconds for s in steps}
+            )
+            if critical_path == float("inf"):
+                critical_path = None
+        else:
+            critical_path = self._estimate_critical_path(steps)
 
         input_versions = {
             "estimator_version": workload_estimate.estimator_version,
@@ -177,6 +213,13 @@ class MigrationPlanner:
             input_versions["config_versions"] = dict(config_versions)
 
         cleanup_rules = self._build_cleanup_rules(regime)
+        safety_margin = self.safety_margin_seconds
+        if (
+            regime == MigrationRegime.EMERGENCY
+            and recovery_feasibility is not None
+            and math.isfinite(recovery_feasibility.safety_margin_seconds)
+        ):
+            safety_margin = recovery_feasibility.safety_margin_seconds
 
         plan = MigrationPlan(
             migration_id=migration_id,
@@ -192,7 +235,7 @@ class MigrationPlanner:
             deadline_seconds=deadline,
             absolute_deadline=absolute_deadline,
             estimated_critical_path_seconds=critical_path,
-            safety_margin_seconds=self.safety_margin_seconds,
+            safety_margin_seconds=safety_margin,
             input_snapshot_versions=input_versions,
             policy_versions={
                 "policy": getattr(policy_decision, "policy_version", "v3")
@@ -201,9 +244,11 @@ class MigrationPlanner:
             fencing_authorized=True,
             cleanup_rules=cleanup_rules,
             authorization_reference=getattr(policy_decision, "decision_id", ""),
+            plan_version="v2-2" if regime == MigrationRegime.EMERGENCY else "v2-1",
             supersedes_plan_id=supersedes_plan_id,
             candidate_assessment_version=candidate_assessment_version,
             checkpoint_id=checkpoint_id,
+            reuse_checkpoint=reuse_checkpoint,
             planner_version=self.planner_version,
         )
         if source_identity:
@@ -280,6 +325,9 @@ class MigrationPlanner:
         successor.source_instance_id = old_plan.source_instance_id
         successor.source_process_start = old_plan.source_process_start
         successor.source_region = old_plan.source_region
+        if successor.reuse_checkpoint:
+            successor.expires_at = old_plan.expires_at
+            successor.safety_margin_seconds = old_plan.safety_margin_seconds
         successor.authorization_reference = (
             f"{successor.authorization_reference}|replan:{reason}"
         )
@@ -333,6 +381,14 @@ class MigrationPlanner:
                 for s in plan.steps
             ],
         }
+        # Preserve the hashes of previously persisted plans.
+        if plan.reuse_checkpoint:
+            canonical["reuse_checkpoint"] = True
+        if plan.plan_version == "v2-2":
+            canonical.update(
+                plan_version=plan.plan_version,
+                safety_margin_seconds=plan.safety_margin_seconds,
+            )
         if plan.input_snapshot_versions.get("s16_event_id"):
             canonical.update(
                 created_at=plan.created_at,
@@ -383,6 +439,9 @@ class MigrationPlanner:
             "ACTIVATE",
             "FINALIZE",
         ]
+        if plan.reuse_checkpoint:
+            order.remove("CHECKPOINT")
+            order.remove("PERSIST")
         op_map = {
             "PRECHECK": "Precheck",
             "CHECKPOINT": "CreateCheckpoint",
@@ -402,7 +461,7 @@ class MigrationPlanner:
         ids_by_type: dict[str, str] = {}
         for name in order:
             stype = PlanStepType[name]
-            if plan.regime == MigrationRegime.EMERGENCY:
+            if plan.regime == MigrationRegime.EMERGENCY and not plan.reuse_checkpoint:
                 if name == "PROVISION":
                     deps = [ids_by_type["PRECHECK"]]
                 elif name == "TRANSFER":

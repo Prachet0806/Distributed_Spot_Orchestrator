@@ -7,6 +7,19 @@ from threading import RLock
 
 logger = logging.getLogger(__name__)
 EVENT_RETENTION = timedelta(days=14)
+# A PENDING/PROCESSING claim older than this is treated as abandoned (the
+# process died mid-handle) and may be re-claimed by a redelivery.
+STALE_CLAIM = timedelta(minutes=5)
+
+
+def _claim_is_stale(status, claimed_at, now) -> bool:
+    if status == "FAILED":
+        return True
+    if status not in ("PENDING", "PROCESSING") or not claimed_at:
+        return False
+    if isinstance(claimed_at, str):
+        claimed_at = datetime.fromisoformat(claimed_at)
+    return now - claimed_at >= STALE_CLAIM
 
 
 class ProcessingStatus(str, Enum):
@@ -25,6 +38,7 @@ class EventLedgerEntry:
     processed_at: datetime | None = None
     attempt_count: int = 0
     last_error: str | None = None
+    claimed_at: datetime | None = None
 
 
 class EventLedger:
@@ -45,6 +59,7 @@ class EventLedger:
                         "consumer_id": consumer_id,
                         "status": "PENDING",
                         "received_at": now.isoformat(),
+                        "claimed_at": now.isoformat(),
                         "expires_at": int((now + EVENT_RETENTION).timestamp()),
                         "attempt_count": 0,
                     },
@@ -63,6 +78,7 @@ class EventLedger:
             self._local_cache[event_id][consumer_id] = EventLedgerEntry(
                 event_id=event_id,
                 consumer_id=consumer_id,
+                claimed_at=datetime.now(timezone.utc),
             )
             return True
 
@@ -71,15 +87,21 @@ class EventLedger:
             table = self.dynamodb.Table(self.table_name)
             table.update_item(
                 Key={"event_id": event_id, "consumer_id": consumer_id},
-                UpdateExpression="SET #s = :p, attempt_count = attempt_count + :inc",
+                UpdateExpression=(
+                    "SET #s = :p, attempt_count = attempt_count + :inc, claimed_at = :t"
+                ),
                 ExpressionAttributeNames={"#s": "status"},
-                ExpressionAttributeValues={":p": "PROCESSING", ":inc": 1},
+                ExpressionAttributeValues={
+                    ":p": "PROCESSING", ":inc": 1,
+                    ":t": datetime.now(timezone.utc).isoformat(),
+                },
             )
         else:
             entry = self._local_cache.get(event_id, {}).get(consumer_id)
             if entry:
                 entry.status = ProcessingStatus.PROCESSING
                 entry.attempt_count += 1
+                entry.claimed_at = datetime.now(timezone.utc)
 
     def mark_completed(self, event_id: str, consumer_id: str):
         if self.dynamodb:
@@ -131,9 +153,10 @@ class EventLedger:
 
     def record_and_check(self, event_id: str, consumer_id: str) -> bool:
         # Dedup gate with FAILED-retry (S14): a fresh record processes;
-        # COMPLETED/PENDING/PROCESSING redeliveries skip; a FAILED record
-        # re-arms for exactly one more attempt per redispatch (the
-        # dispatcher drives redelivery; no unbounded loop lives here).
+        # COMPLETED and live PENDING/PROCESSING redeliveries skip; a FAILED
+        # record, or a PENDING/PROCESSING claim older than STALE_CLAIM (its
+        # handler died), re-arms for exactly one more attempt per redispatch
+        # (the dispatcher drives redelivery; no unbounded loop lives here).
         recorded = self.record(event_id, consumer_id)
         if recorded:
             return True
@@ -141,17 +164,26 @@ class EventLedger:
             table = self.dynamodb.Table(self.table_name)
             key = {"event_id": event_id, "consumer_id": consumer_id}
             entry = table.get_item(Key=key, ConsistentRead=True).get("Item") or {}
-            if entry.get("status") != "FAILED":
+            now = datetime.now(timezone.utc)
+            claimed = entry.get("claimed_at") or entry.get("received_at")
+            if not _claim_is_stale(entry.get("status"), claimed, now):
                 return False
             try:
+                # Conditional on the exact claim observed, so two redeliveries
+                # cannot both re-arm it.
                 table.update_item(
                     Key=key,
-                    UpdateExpression="SET #status = :pending",
-                    ConditionExpression="#status = :failed AND attempt_count = :attempt",
+                    UpdateExpression="SET #status = :pending, claimed_at = :now",
+                    ConditionExpression=(
+                        "#status = :seen AND attempt_count = :attempt"
+                        " AND (attribute_not_exists(claimed_at) OR claimed_at = :claimed)"
+                    ),
                     ExpressionAttributeNames={"#status": "status"},
                     ExpressionAttributeValues={
-                        ":failed": "FAILED", ":pending": "PENDING",
+                        ":seen": entry["status"], ":pending": "PENDING",
                         ":attempt": entry["attempt_count"],
+                        ":claimed": entry.get("claimed_at") or "",
+                        ":now": now.isoformat(),
                     },
                 )
                 return True
@@ -161,7 +193,11 @@ class EventLedger:
                 raise
         with self._lock:
             entry = self._local_cache.get(event_id, {}).get(consumer_id)
-            if entry is None or entry.status != ProcessingStatus.FAILED:
+            now = datetime.now(timezone.utc)
+            if entry is None or not _claim_is_stale(
+                entry.status.value, entry.claimed_at or entry.received_at, now
+            ):
                 return False
             entry.status = ProcessingStatus.PENDING
+            entry.claimed_at = now
             return True

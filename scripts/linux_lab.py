@@ -39,6 +39,27 @@ def port():
         return sock.getsockname()[1]
 
 
+# Two samples 1 s apart: schedstat is "on-CPU ns, runqueue-wait ns, slices",
+# so the deltas tell CPU starvation from sleeping; cpu.stat shows throttling.
+PROCESS_STATE_COMMAND = r"""
+pid=$(python3 -c 'import json;print(json.load(open("/opt/job_workspace/execution.json"))["pid"])' 2>/dev/null)
+echo "pid=$pid"; cat /proc/loadavg
+[ -n "$pid" ] && [ -d "/proc/$pid" ] || { echo "workload not running"; exit 0; }
+grep -E '^(State|Threads|voluntary_ctxt_switches|nonvoluntary_ctxt_switches|Cpus_allowed_list)' /proc/$pid/status
+echo "timerslack_ns=$(cat /proc/$pid/timerslack_ns 2>/dev/null)"
+cg=$(sed -n 's/^0:://p' /proc/$pid/cgroup); echo "cgroup=$cg"
+cat /sys/fs/cgroup$cg/cpu.max /sys/fs/cgroup$cg/cpu.stat 2>/dev/null
+for round in 1 2; do
+  echo "--- sample $round $(date +%s.%N)"
+  for task in /proc/$pid/task/*; do
+    echo "$(basename $task) $(cut -d' ' -f3,14,15 $task/stat) $(cat $task/schedstat) $(cat $task/wchan 2>/dev/null)"
+  done
+  [ $round = 1 ] && sleep 1
+done
+cat /opt/job_workspace/progress.json 2>/dev/null
+"""
+
+
 def wait_completion(path, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -931,6 +952,9 @@ def main():
                 rollback_source=worker.resume_source,
             )
             start = time.monotonic()
+            # The decision point: work left after this is what must pay back
+            # the migration (ADR-027).
+            evidence["migration_started_seconds"] = start - workload_started
             if args.dispatch_instance:
                 evidence["dispatch_effect_started_monotonic"] = start
             if args.recover:
@@ -1096,7 +1120,8 @@ def main():
             # Complete the real restored process and compare its deterministic
             # output with an uninterrupted run of exactly the same work.
             completion_path = lab / completed_host / "workspace/completion.json"
-            completion = wait_completion(completion_path, workload_wait + 30)
+            # A slow restore is measured as added time, not failed as a timeout.
+            completion = wait_completion(completion_path, 2 * workload_wait + 60)
             evidence["completion_seconds"] = (
                 datetime.fromisoformat(completion["observed_at"]) - workload_started_utc
             ).total_seconds()
@@ -1215,6 +1240,19 @@ def main():
                         logfile,
                         destination / (logfile.parent.name + "-" + logfile.name),
                     )
+                # Why a restored workload runs slowly (CPU starvation, cgroup
+                # throttling, timer slack, stopped threads) is only visible
+                # while it is alive, so record it before the namespace dies.
+                if name in transports:
+                    try:
+                        state = transports[name].run_command(
+                            PROCESS_STATE_COMMAND, timeout=15
+                        )
+                        (destination / "process-state.txt").write_text(
+                            state["stdout"] + state.get("stderr", "")
+                        )
+                    except Exception as exc:  # diagnostics must not mask the result
+                        (destination / "process-state.txt").write_text(repr(exc))
             for transport in transports.values():
                 transport.close()
             for process in processes:

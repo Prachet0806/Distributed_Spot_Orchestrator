@@ -76,18 +76,52 @@ def _heartbeat_payload(progress_path=None):
     return payload
 
 
-def _heartbeat(stop_event, interval=15.0, progress_path=None):
+def _heartbeat(stop_event, interval=15.0, progress_path=None, wake_event=None):
+    """Write heartbeat/v1 every ``interval`` seconds until ``stop_event``.
+
+    ``wake_event`` lets the process request an immediate beat. The runner sets
+    it on SIGCONT: a restored workload is held stopped until the controller
+    activates it, and activation waits for a heartbeat newer than the SIGCONT.
+    Without the wake, that wait lasts for whatever remained of the interval when
+    the source was frozen (about 13 s per migration in the CP4 matrix).
+    """
     path = os.path.join(WORKSPACE_ROOT, "heartbeat.json")
     if progress_path is None:
         progress_path = os.path.join(WORKSPACE_ROOT, "progress.json")
+    if wake_event is None:
+        wake_event = stop_event
     while not stop_event.is_set():
+        if wake_event is not stop_event:
+            wake_event.clear()  # before the write: a wake during it beats again
         try:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             write_json(path, _heartbeat_payload(progress_path))
         except Exception:
             pass
-        if stop_event.wait(interval):
-            break
+        if wake_event is stop_event:
+            if stop_event.wait(interval):
+                break
+            continue
+        wake_event.wait(interval)
+
+
+def _install_activation_wake(wake_event):
+    """Request an immediate heartbeat whenever the process is continued.
+
+    The kernel resumes a stopped process on SIGCONT regardless of the handler,
+    so this only adds the wake; it does not change stop/continue semantics.
+    Returns False where SIGCONT is unavailable or the handler cannot be set.
+    """
+    import signal
+
+    sigcont = getattr(signal, "SIGCONT", None)
+    if sigcont is None:
+        return False
+    try:
+        signal.signal(sigcont, lambda _signum, _frame: wake_event.set())
+    except (ValueError, OSError):  # not the main thread, or unsupported
+        return False
+    return True
 
 
 def main():
@@ -125,8 +159,13 @@ def main():
     post_restore(progress_path)
 
     stop_event = threading.Event()
+    wake_event = threading.Event()
+    _install_activation_wake(wake_event)
     heartbeat_thread = threading.Thread(
-        target=_heartbeat, args=(stop_event,), daemon=True
+        target=_heartbeat,
+        args=(stop_event,),
+        kwargs={"wake_event": wake_event},
+        daemon=True,
     )
     heartbeat_thread.start()
 
@@ -168,6 +207,7 @@ def main():
         except Exception as exc:
             failure = failure or f"Final checkpoint failed: {exc}"
         stop_event.set()
+        wake_event.set()  # end the heartbeat wait now, as stop_event.wait did
         heartbeat_thread.join(timeout=2)
         receipt = _heartbeat_payload(progress_path)
         receipt.pop("workload", None)

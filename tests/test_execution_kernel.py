@@ -369,10 +369,13 @@ def test_emergency_provisions_exactly_once(tmp_path, caplog):
     assert "admitted_budget_overrun=0" in caplog.text
 
 
-@pytest.mark.parametrize("after_fencing", [False, True])
-def test_emergency_overrun_respects_the_fencing_boundary(
-    tmp_path, caplog, monkeypatch, after_fencing,
+@pytest.mark.parametrize("boundary", [MigrationState.RESTORING, MigrationState.VALIDATING])
+def test_emergency_deadline_after_durable_checkpoint_does_not_abort(
+    tmp_path, caplog, monkeypatch, boundary,
 ):
+    """O2: the deadline bounds checkpoint + persist only. Once the checkpoint
+    is durable, the provider reclaiming the source no longer endangers the
+    job, so a deadline passing before or after fencing lets it finish."""
     from common_time import utc_now
 
     now = utc_now()
@@ -383,21 +386,41 @@ def test_emergency_overrun_respects_the_fencing_boundary(
     plan = _plan(regime=MigrationRegime.EMERGENCY, absolute_deadline=deadline)
 
     def advance_deadline(old, new):
-        boundary = MigrationState.VALIDATING if after_fencing else MigrationState.RESTORING
         if new == boundary:
             clock[0] = deadline + timedelta(seconds=1)
 
     with caplog.at_level("INFO", logger="orchestrator.migration_coordinator"):
         outcome = coord.execute_plan(plan, advance_deadline)
-    if after_fencing:
-        assert outcome.current_state == MigrationState.SUCCESS
-        assert calls == ["invalidate", "terminate", "verify"]
-    else:
-        assert outcome.replan_requested == "deadline-drift"
-        assert calls == []
-    assert "admitted=1 budget_overrun=1" in caplog.text
-    assert "admitted_budget_overrun=1" in caplog.text
-    assert f"admitted_deadline_missed=1 fencing_confirmed={int(after_fencing)}" in caplog.text
+    assert outcome.current_state == MigrationState.SUCCESS
+    assert calls == ["invalidate", "terminate", "verify"]
+    # Judged when the checkpoint became durable: well inside the deadline.
+    assert outcome.deadline_remaining_at_durable == pytest.approx(600, abs=1)
+    assert "admitted=1 budget_overrun=0" in caplog.text
+    assert "admitted_deadline_missed=0 fencing_confirmed=1" in caplog.text
+
+
+def test_emergency_deadline_before_durable_checkpoint_aborts_pre_fence(
+    tmp_path, caplog, monkeypatch,
+):
+    from common_time import utc_now
+
+    now = utc_now()
+    deadline = now + timedelta(seconds=600)
+    clock = [now]
+    monkeypatch.setattr("orchestrator.migration_coordinator.utc_now", lambda: clock[0])
+    coord, calls = _coordinator(_registry(tmp_path))
+    plan = _plan(regime=MigrationRegime.EMERGENCY, absolute_deadline=deadline)
+    def late_persist():
+        clock[0] = deadline + timedelta(seconds=1)  # deadline passes mid-persist
+        raise MigrationFailed("persist interrupted")
+
+    coord._execute_persisting = late_persist
+    with caplog.at_level("INFO", logger="orchestrator.migration_coordinator"):
+        outcome = coord.execute_plan(plan)
+    assert outcome.current_state == MigrationState.FAILED
+    assert calls == []  # never fenced
+    assert outcome.deadline_remaining_at_durable is None
+    assert "admitted_deadline_missed=1 fencing_confirmed=0" in caplog.text
 
 
 def test_emergency_budget_rejection_is_not_counted_as_admitted_overrun(tmp_path, caplog):
@@ -555,6 +578,45 @@ def test_postfence_supersession_rejected(tmp_path):
     )
     with pytest.raises(MigrationFailed, match="post-fence"):
         coord.supersede_and_replan(MigrationPlanner(), "newer plan")
+
+
+@pytest.mark.parametrize(
+    "invalid_metadata", [{"lineage_id": "different-job"}, {"execution_epoch": 1}],
+    ids=["wrong-lineage", "wrong-epoch"],
+)
+def test_invalid_checkpoint_lineage_blocks_fencing(tmp_path, monkeypatch, invalid_metadata):
+    registry = _registry(tmp_path)
+    store = CheckpointStore()
+    reads = store.get
+    containment_checks = []
+    rolled_back = []
+
+    def confirm_containment(state):
+        containment_checks.append(state.target_pid)
+        return True
+
+    def read_checkpoint(checkpoint_id):
+        doc = reads(checkpoint_id)
+        return {**doc, **invalid_metadata} if containment_checks else doc
+
+    monkeypatch.setattr(store, "get", read_checkpoint)
+    coordinator, fence_calls = _coordinator(
+        registry, checkpoint_store=store,
+        target_containment_probe=confirm_containment,
+        rollback_source=lambda plan: rolled_back.append(plan.job_id),
+    )
+    phases = []
+    outcome = coordinator.execute_plan(_plan(), lambda _, new: phases.append(new))
+
+    assert outcome.current_state == MigrationState.FAILED
+    assert containment_checks == [outcome.target_pid]
+    assert MigrationState.FENCING not in phases
+    assert fence_calls == [] and not outcome.fencing_confirmed
+    assert registry.get("job-1")["execution_epoch"] == 0
+    assert rolled_back == ["job-1"]
+    audit = coordinator._audit_store.list_by_job("job-1")
+    assert [entry["event_type"] for entry in audit] == ["MIGRATION_FAILED"]
+    assert "Checkpoint lineage or execution epoch unverified" in audit[0]["reason"]
 
 
 def test_postfence_validation_failure_is_forward_only(tmp_path):

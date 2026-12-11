@@ -49,7 +49,10 @@ run_with_timeout() {
 CMD="${1:-}"; shift || true
 
 case "$CMD" in
-  dump)
+  dump|snapshot)
+    # snapshot (O3): same checkpoint, but the job keeps running.
+    LEAVE=--leave-stopped
+    [ "$CMD" = snapshot ] && LEAVE=--leave-running
     PID="${1:-}"; DIR="${2:-$DEFAULT_DIR}"; shift 2 2>/dev/null || shift $# 2>/dev/null || true
     [ -z "${PID:-}" ] && usage
     need_criu || exit 3
@@ -71,7 +74,7 @@ case "$CMD" in
       exit 3
     fi
     run_with_timeout "${CRIU_DUMP_TIMEOUT:-280}" \
-      criu dump -t "$PID" --images-dir "$DIR" --shell-job --leave-stopped -v4 -o dump.log "$@"
+      criu dump -t "$PID" --images-dir "$DIR" --shell-job "$LEAVE" -v4 -o dump.log "$@"
     rc=$?
     [ $rc -eq 124 ] && exit 2
     [ $rc -eq 0 ] || exit 1

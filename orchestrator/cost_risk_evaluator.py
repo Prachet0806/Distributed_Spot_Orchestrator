@@ -83,16 +83,52 @@ def checkpoint_pricing(config, source_region, target_region):
     return inputs, evidence
 
 
+GB = 1e9  # providers bill transfer and storage in decimal GB
+
+
+def horizon_seconds(workload_estimate: WorkloadEstimate) -> float:
+    """ADR-025 conservative horizon: the point estimate, capped by its lower bound."""
+    remaining = workload_estimate.remaining_runtime_seconds or 0.0
+    lower = workload_estimate.remaining_runtime_lower_bound_seconds
+    if lower is not None and math.isfinite(lower) and lower > 0:
+        remaining = min(remaining, lower)
+    return max(remaining, 0.0)
+
+
+def interruption_probability(hourly: float, hours: float) -> float:
+    """P(at least one interruption within `hours`) from an hourly probability
+    (risk-evidence/v1 is explicitly hourly), assuming a constant hazard."""
+    hourly = min(max(hourly or 0.0, 0.0), 1.0)
+    return 1.0 - (1.0 - hourly) ** max(hours, 0.0)
+
+
 class CostRiskEvaluator:
+    """ADR-026 cost model. Costs run over the conservative remaining-work
+    horizon; interruptions cost a bounded loss, not the whole remaining run."""
+
     def __init__(
         self,
         storage_cost_per_gb_month: float = 0.023,
         transfer_cost_per_gb: float = 0.09,
-        risk_model_version: str = "v2-basic-1",
+        risk_model_version: str = "v3-hazard-1",
+        transfer_bytes_per_second: float = 62_500_000.0,
+        interruption_loss_seconds: float = 1800.0,
+        migration_failure_rate: float = 0.05,
+        price_stability_window_seconds: float | None = 86400.0,
+        failure_rate_min_samples: int = 20,
     ):
         self.storage_cost_per_gb_month = storage_cost_per_gb_month
         self.transfer_cost_per_gb = transfer_cost_per_gb
         self.risk_model_version = risk_model_version
+        self.transfer_bytes_per_second = transfer_bytes_per_second
+        self.interruption_loss_seconds = interruption_loss_seconds
+        self.migration_failure_rate = migration_failure_rate
+        self.price_stability_window_seconds = price_stability_window_seconds
+        self.failure_rate_min_samples = failure_rate_min_samples
+
+    def _interruption_cost(self, hourly_risk: float, hours: float, price: float) -> float:
+        loss_hours = self.interruption_loss_seconds / 3600
+        return interruption_probability(hourly_risk, hours) * loss_hours * price
 
     def evaluate_stay(
         self,
@@ -100,14 +136,12 @@ class CostRiskEvaluator:
         workload_estimate: WorkloadEstimate,
         interruption_risk: float,
     ) -> CostAnalysis:
-        remaining_hours = (
-            workload_estimate.remaining_runtime_seconds / 3600
-            if workload_estimate.remaining_runtime_seconds
-            else 0
-        )
+        remaining_hours = horizon_seconds(workload_estimate) / 3600
 
         current_compute = current_price_per_hour * remaining_hours
-        expected_risk = current_compute * interruption_risk
+        expected_risk = self._interruption_cost(
+            interruption_risk, remaining_hours, current_price_per_hour
+        )
 
         breakdown = CostBreakdown(
             current_cost_per_hour=current_price_per_hour,
@@ -130,7 +164,7 @@ class CostRiskEvaluator:
             cost_breakdown=breakdown,
             assumptions=[
                 "No migration performed",
-                "Risk modeled as interruption probability",
+                "Interruption: constant hourly hazard x bounded loss",
             ],
             confidence=workload_estimate.prediction_confidence,
             evaluated_at=datetime.now(timezone.utc),
@@ -162,17 +196,19 @@ class CostRiskEvaluator:
         download_transfer_cost_per_gb: float | None = None,
         storage_duration_seconds: float | None = None,
         storage_cost_per_gb_month: float | None = None,
+        transfer_bytes_per_second: float | None = None,
+        speed_ratio: float = 1.0,
+        migration_failure_rate: float | None = None,
+        cutover_seconds: float | None = None,
     ) -> CostAnalysis:
-        remaining_hours = (
-            workload_estimate.remaining_runtime_seconds / 3600
-            if workload_estimate.remaining_runtime_seconds
-            else 0
-        )
+        """speed_ratio = target runtime / source runtime for the same work.
 
-        current_compute = current_price_per_hour * remaining_hours
-        candidate_compute = candidate_price_per_hour * remaining_hours
+        cutover_seconds: measured P95 time the job makes no progress
+        (ADR-027). When given it replaces the per-step duration guesses."""
+        remaining_hours = horizon_seconds(workload_estimate) / 3600
+        size_bytes = checkpoint_size_bytes or 0
+        checkpoint_size_gb = size_bytes / GB
 
-        checkpoint_size_gb = (checkpoint_size_bytes or 0) / (1024**3)
         storage_months = max(storage_duration_seconds or 0.0, 0.0) / (30 * 24 * 3600)
         storage_rate = (
             self.storage_cost_per_gb_month
@@ -183,26 +219,52 @@ class CostRiskEvaluator:
         download_rate = self.transfer_cost_per_gb if download_transfer_cost_per_gb is None else download_transfer_cost_per_gb
         transfer_cost = checkpoint_size_gb * (upload_rate + download_rate)
 
-        migration_overhead_hours = 0.0
-        if checkpoint_duration_seconds:
-            migration_overhead_hours += checkpoint_duration_seconds / 3600
-        if transfer_duration_seconds:
-            migration_overhead_hours += transfer_duration_seconds / 3600
-        if provision_duration_seconds:
-            migration_overhead_hours += provision_duration_seconds / 3600
-        if restore_duration_seconds:
-            migration_overhead_hours += restore_duration_seconds / 3600
-        if validation_duration_seconds:
-            migration_overhead_hours += validation_duration_seconds / 3600
-        migration_overhead_hours += (
-            persist_duration_seconds
-            + fencing_duration_seconds
-            + activation_duration_seconds
-            + finalization_duration_seconds
+        # Transfer time follows checkpoint size: upload + download legs.
+        if transfer_duration_seconds is None:
+            bandwidth = transfer_bytes_per_second or self.transfer_bytes_per_second
+            transfer_duration_seconds = 2 * size_bytes / bandwidth
+        checkpoint_s = checkpoint_duration_seconds or 0.0
+        provision_s = provision_duration_seconds or 0.0
+        # shortcut: legs assumed symmetric, so the source waits on half the
+        # transfer; split them if upload/download throughput is measured apart.
+        source_stall_s = (
+            checkpoint_s + transfer_duration_seconds / 2
+            + persist_duration_seconds + fencing_duration_seconds
+        )
+        # The target is provisioned before the dump, so it sits billed for
+        # the whole cutover; provisioning itself overlaps source progress.
+        cutover_s = (
+            checkpoint_s + transfer_duration_seconds
+            + (restore_duration_seconds or 0.0) + (validation_duration_seconds or 0.0)
+            + persist_duration_seconds + fencing_duration_seconds
+            + activation_duration_seconds + finalization_duration_seconds
+        )
+        if cutover_seconds is not None:
+            # Measured from dump to finalization: the source is stopped and
+            # the target billed for all of it.
+            source_stall_s = cutover_s = cutover_seconds
+        # The target is billed from launch, so its provisioning time counts
+        # even though the source keeps working meanwhile.
+        migration_overhead_cost = (
+            current_price_per_hour * source_stall_s
+            + candidate_price_per_hour * (cutover_s + provision_s)
         ) / 3600
 
-        migration_overhead_cost = migration_overhead_hours * current_price_per_hour
-        expected_risk = candidate_compute * interruption_risk
+        # Work done on the source while the target provisions, the rest on
+        # the target at its own speed.
+        source_work_hours = min(provision_s / 3600, remaining_hours)
+        target_hours = (remaining_hours - source_work_hours) * speed_ratio
+        window = self.price_stability_window_seconds
+        cheap_hours = target_hours if window is None else min(target_hours, window / 3600)
+        # Past the window the price gap is assumed gone (spot prices drift).
+        candidate_compute = (
+            current_price_per_hour * source_work_hours
+            + candidate_price_per_hour * cheap_hours
+            + current_price_per_hour * (target_hours - cheap_hours)
+        )
+        expected_risk = self._interruption_cost(
+            interruption_risk, target_hours, candidate_price_per_hour
+        )
 
         total_migration_cost = (
             storage_cost
@@ -213,9 +275,20 @@ class CostRiskEvaluator:
             + migration_overhead_cost
         )
 
-        expected_total_cost = candidate_compute + total_migration_cost + expected_risk
-        expected_savings = current_compute * (1 + stay_interruption_risk) - expected_total_cost
-        completion_time_delta = migration_overhead_hours * 3600
+        stay_total = current_price_per_hour * remaining_hours + self._interruption_cost(
+            stay_interruption_risk, remaining_hours, current_price_per_hour
+        )
+        failure_rate = (
+            self.migration_failure_rate
+            if migration_failure_rate is None else migration_failure_rate
+        )
+        # A failed migration still pays M, then the job runs on as if it stayed.
+        expected_savings = (
+            (1 - failure_rate) * (stay_total - candidate_compute - expected_risk)
+            - total_migration_cost
+        )
+        expected_total_cost = stay_total - expected_savings
+        completion_time_delta = cutover_s + (target_hours - (remaining_hours - source_work_hours)) * 3600
 
         breakdown = CostBreakdown(
             current_cost_per_hour=current_price_per_hour,
@@ -237,9 +310,11 @@ class CostRiskEvaluator:
             status="CANDIDATE_EVALUATED",
             cost_breakdown=breakdown,
             assumptions=[
-                "Linear cost projection",
-                "Risk proportional to compute time",
-                "Migration overhead additive",
+                "Costs over the conservative remaining-work horizon",
+                "Interruption: constant hourly hazard x bounded loss",
+                "Transfer time = 2 x size / bandwidth",
+                "Price gap holds only within the stability window",
+                f"Migration failure rate {failure_rate:.3f}",
             ],
             confidence=workload_estimate.prediction_confidence,
             evaluated_at=datetime.now(timezone.utc),

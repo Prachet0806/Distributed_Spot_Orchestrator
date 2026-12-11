@@ -63,6 +63,20 @@ class MigrationRecord:
     policy_config_version: str = ""
     planner_version: str = "v2-1"
     coordinator_version: str = "v2-1"
+    # Restored progress rate / pre-migration rate, set once the target has
+    # a measured rate (ADR-027). Below 1.0 means the restored job is slower.
+    restore_rate_ratio: float | None = None
+
+
+# Steps that run while the job makes no progress. Provisioning and
+# prechecking overlap source progress, so they are not migration cost.
+NON_CUTOVER_STEPS = {"prechecking", "provisioning"}
+# Upper bounds of checkpoint-size bands; cutover time is compared within one.
+SIZE_BANDS_BYTES = (16 << 20, 128 << 20, 1 << 30, float("inf"))
+
+
+def size_band(size_bytes) -> float:
+    return next(b for b in SIZE_BANDS_BYTES if (size_bytes or 0) <= b)
 
 
 class MigrationHistory:
@@ -112,9 +126,13 @@ class MigrationHistory:
             risk_model_version="",
             policy_config_version="",
         )
-        if getattr(plan, "input_snapshot_versions", {}).get("s16_event_id"):
-            # The successor owns the attempt's outcome and its own economics.
-            # The predecessor remains in the immutable Plan Store and journal.
+        if getattr(plan, "supersedes_plan_id", None) or getattr(
+            plan, "input_snapshot_versions", {}
+        ).get("s16_event_id"):
+            # Successors keep the attempt's migration_id. The successor owns the
+            # attempt's outcome and its own economics; without this, lookups by
+            # id would complete the predecessor's record instead. The
+            # predecessor remains in the immutable Plan Store and journal.
             self._records = [prior for prior in self._records if prior.migration_id != plan.migration_id]
         if self.storage:
             self.storage.save(record)
@@ -179,6 +197,76 @@ class MigrationHistory:
 
     def get_recent(self, limit: int = 100) -> list[MigrationRecord]:
         return sorted(self._records, key=lambda r: r.started_at, reverse=True)[:limit]
+
+    def observed_failure_rate(self, min_samples: int = 20) -> float | None:
+        """Share of finished arbitrage migrations that failed or aborted (ADR-026);
+        None below min_samples. Superseded attempts are not judged.
+        shortcut: reads this process's records only, so it restarts empty;
+        load from storage if restarts are frequent."""
+        done = [
+            r for r in self._records
+            if r.completed_at and r.regime == "ARBITRAGE"
+            and r.outcome != MigrationOutcome.SUPERSEDED
+        ]
+        if len(done) < min_samples:
+            return None
+        failed = sum(r.outcome in (MigrationOutcome.FAILED, MigrationOutcome.ABORTED) for r in done)
+        return failed / len(done)
+
+    def _cutover(self, record) -> tuple[float, float] | None:
+        """(checkpoint size, seconds the job made no progress) or None."""
+        steps = [s for s in record.steps if s["step"] not in NON_CUTOVER_STEPS]
+        size = _step_result_dict(
+            next((s for s in steps if s["step"] == "checkpointing"), {})
+        ).get("size_bytes")
+        if not steps or not size:
+            return None
+        # shortcut: sums step durations, so the O8 persist/prestage overlap
+        # is counted twice (conservative); use phase wall-clock if it matters.
+        return size, sum(s.get("duration_seconds") or 0.0 for s in steps)
+
+    def cutover_p95(self, size_bytes, min_samples: int = 5) -> float | None:
+        """ADR-027: P95 seconds of lost progress for successful arbitrage
+        migrations in the same checkpoint-size band; None below min_samples."""
+        from orchestrator.recovery_feasibility import _percentile
+
+        band = size_band(size_bytes)
+        samples = sorted(
+            seconds for size, seconds in (
+                self._cutover(r) or (None, None) for r in self._records
+                if r.outcome == MigrationOutcome.SUCCESS and r.regime == "ARBITRAGE"
+            )
+            if size is not None and size_band(size) == band
+        )
+        return _percentile(samples, 95.0) if len(samples) >= min_samples else None
+
+    def record_restore_rate(self, job_id: str, execution_epoch: int, ratio: float):
+        """Attach the measured post-restore rate ratio to the successful
+        migration that started this epoch. Returns True when recorded."""
+        record = next(
+            (r for r in reversed(self._records)
+             if r.job_id == job_id and r.outcome == MigrationOutcome.SUCCESS
+             and r.execution_epoch + 1 == execution_epoch
+             and r.restore_rate_ratio is None),
+            None,
+        )
+        if record is None:
+            return False
+        record.restore_rate_ratio = ratio
+        if self.storage:
+            self.storage.save(record)
+        return True
+
+    def restore_slowdown_p95(self, min_samples: int = 5) -> float:
+        """P95 factor by which restored jobs ran slower (>= 1.0; 1.0 below
+        min_samples). Multiplies the target's runtime in the cost model."""
+        from orchestrator.recovery_feasibility import _percentile
+
+        factors = sorted(
+            max(1.0, 1.0 / r.restore_rate_ratio) for r in self._records
+            if r.restore_rate_ratio and r.restore_rate_ratio > 0
+        )
+        return _percentile(factors, 95.0) if len(factors) >= min_samples else 1.0
 
     def get_feedback_for_estimator(self, job_id: str) -> list[dict]:
         records = self.get_job_history(job_id)

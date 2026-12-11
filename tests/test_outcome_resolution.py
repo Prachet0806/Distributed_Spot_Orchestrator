@@ -397,22 +397,20 @@ def test_s22_capacity_unavailable_retries_with_backoff_then_fails(tmp_path):
     assert _unknown_ops(out) == []  # coded failure, never UNKNOWN
 
 
-def test_s22_backoff_yielding_to_emergency_deadline(tmp_path):
-    # Direct retry-path proof (the precheck budget gate would refuse a
-    # 1 s-deadline plan before any attempt; here the deadline collapses
-    # AFTER the first attempt fails, so backoff itself must yield).
+@pytest.mark.parametrize("step_type", ["PROVISION", "PERSIST"])
+def test_s22_backoff_yields_to_deadline_only_for_deadline_bound_steps(step_type):
     from types import SimpleNamespace
 
-    from orchestrator.migration_coordinator import (
-        DeadlineExceeded,
-        MigrationExecutionState,
-    )
+    from orchestrator.migration_coordinator import DeadlineExceeded, MigrationExecutionState
 
     sleeps, calls = [], []
 
     def _throttled():
         calls.append(1)
-        raise CodedError("CAPACITY_UNAVAILABLE", "throttled", transience="TRANSIENT")
+        if len(calls) == 1:
+            code = "CAPACITY_UNAVAILABLE" if step_type == "PROVISION" else "CHECKPOINT_PERSIST_FAILED"
+            raise CodedError(code, "throttled", transience="TRANSIENT")
+        return "provisioned"
 
     plan = _plan(
         regime=MigrationRegime.EMERGENCY,
@@ -445,15 +443,22 @@ def test_s22_backoff_yielding_to_emergency_deadline(tmp_path):
         expected_epoch=0,
     )
     coord._start_mono = coord._monotonic()
-    # Collapse the deadline after the plan admitted: backoff (~2 s) now
-    # exceeds the remaining budget (~1 s) → yield, no doomed sleep.
+    # Provisioning is independent of the source and can retry past the notice;
+    # a persist backoff (~2 s) longer than the budget (~1 s) must yield instead.
     plan.absolute_deadline = datetime.now(timezone.utc) + timedelta(seconds=1)
-    with pytest.raises(DeadlineExceeded):
-        coord._run_operation_with_retry(
-            step_type="PROVISION",
-            operation_id="op-1",
-            func=_throttled,
-            timeout=30.0,
-            default_code="PROVISION_FAILED",
-        )
-    assert len(calls) == 1 and sleeps == []
+    if step_type == "PERSIST":
+        with pytest.raises(DeadlineExceeded):
+            coord._run_operation_with_retry(
+                step_type="PERSIST", operation_id="op-1", func=_throttled,
+                timeout=30.0, default_code="CHECKPOINT_PERSIST_FAILED",
+            )
+        assert len(calls) == 1 and sleeps == []
+        return
+    assert coord._run_operation_with_retry(
+        step_type="PROVISION",
+        operation_id="op-1",
+        func=_throttled,
+        timeout=30.0,
+        default_code="PROVISION_FAILED",
+    ) == "provisioned"
+    assert len(calls) == 2 and len(sleeps) == 1

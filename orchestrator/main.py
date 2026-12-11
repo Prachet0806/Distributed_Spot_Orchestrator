@@ -1,5 +1,6 @@
 # orchestrator/main.py
 import argparse
+from dataclasses import replace
 import ipaddress
 import hmac
 import json
@@ -41,7 +42,6 @@ from orchestrator.checkpoint_manager import CheckpointManager
 from orchestrator.cleanup_executor import CleanupExecutor
 from orchestrator.config_loader import load_runtime_config
 from orchestrator.constants import (
-    COOLDOWN_SECONDS,
     HEALTH_CHECK_PORT,
     MAX_CONCURRENT_MIGRATIONS,
     MAX_MIGRATIONS_PER_HOUR,
@@ -74,7 +74,7 @@ from orchestrator.recovery_feasibility import (
 from orchestrator.transfer_manager import TransferManager
 from orchestrator.risk_evidence import UNKNOWN_INTERRUPTION_RISK
 from orchestrator.validator import Validator
-from orchestrator.watcher import SpotPriceWatcher
+from orchestrator.watcher import SpotPriceWatcher, pool_price, usable_price
 from orchestrator.workload_estimator import (
     EstimatorConfig,
     WorkloadEstimator,
@@ -175,6 +175,28 @@ def start_health_server(
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
+
+
+def _emergency_replan_can_fit(plan):
+    """True unless an emergency successor's deadline-bound work cannot fit."""
+    if not plan.is_emergency() or plan.absolute_deadline is None:
+        return True
+    from orchestrator.deadlines import deadline_critical_seconds, remaining_budget_seconds
+
+    required = deadline_critical_seconds(
+        {s.name: s.estimated_seconds for s in plan.steps}
+    ) + plan.safety_margin_seconds
+    return remaining_budget_seconds(plan.absolute_deadline) >= required
+
+
+def _effective_cooldown(context):
+    """One cooldown for policy and execution: the CLI flag when given,
+    otherwise the baseline policy value (D5: these used to disagree, 3 h vs
+    900 s, and the stricter one silently won)."""
+    override = getattr(context.values["args"], "cooldown_seconds", None)
+    if override is not None:
+        return float(override)
+    return float(context.values["policy"].arbitrage.config.cooldown_seconds)
 
 
 def _stage_pending(registry, job_id, attrs, log=None):
@@ -594,7 +616,12 @@ def _admit_plan_to_store(plan_store, plan, log=None):
                 {
                     "step_id": f"{plan.migration_id[:8]}-{name}",
                     "type": _PLAN_STEP_TYPES.get(str(name).lower(), str(name).upper()),
-                    "state": "PENDING",
+                    "state": (
+                        "SKIPPED"
+                        if getattr(plan, "reuse_checkpoint", False)
+                        and name in {"checkpointing", "persisting"}
+                        else "PENDING"
+                    ),
                     "operation_id": None,
                     "estimated_seconds": getattr(s, "estimated_seconds", None),
                 }
@@ -869,7 +896,9 @@ def _load_s16_successor(plan_store, doc):
     plan = decode_plan(doc)
     if (not plan.is_emergency() or not plan.supersedes_plan_id
         or plan.plan_id != s16_successor_id(plan.supersedes_plan_id)
-        or plan.absolute_deadline is None or plan.expires_at != plan.absolute_deadline):
+        # Emergency plans stay valid past the provider deadline (the budget
+        # gate enforces it for the deadline-bound steps), never before it.
+        or plan.absolute_deadline is None or plan.expires_at < plan.absolute_deadline):
         raise ValueError("S16 successor identity or interruption deadline is invalid")
     predecessor = _s16_predecessor(plan_store, plan.supersedes_plan_id)
     fields = ("migration_id", "job_id", "execution_epoch", "pid", "source_host",
@@ -996,6 +1025,42 @@ def _job_regime(job, region, context):
     return job, MigrationRegime.EMERGENCY, event
 
 
+def _take_standby_checkpoint(context, job, log):
+    """O3: a rebalance recommendation usually precedes a reclaim. Take one
+    durable checkpoint per epoch while the job keeps running, so a later
+    interruption can restore from it instead of dumping inside the notice."""
+    from orchestrator.checkpoint_manager import STANDBY_PREFIX, standby_checkpoint
+
+    job_id, epoch = job["job_id"], job.get("execution_epoch", 0)
+    store = context.values.get("checkpoint_store")
+    wired = context.values.get("_wired_coordinator")
+    if store is None or wired is None or standby_checkpoint(store, job_id, epoch):
+        return
+    if not job.get("pid") or not job.get("public_ip"):
+        return
+    try:
+        manager = wired().checkpoint_manager
+        result = manager.dump(
+            job_id=job_id, pid=job["pid"], host=job["public_ip"],
+            execution_epoch=epoch, leave_running=True,
+            operation_id=f"{STANDBY_PREFIX[4:]}{job_id}-{epoch}",
+        )
+        manager.persist(result.checkpoint_id, job_id=job_id)
+        log.info("Job %s standby checkpoint %s is durable", job_id, result.checkpoint_id)
+    except Exception as exc:
+        log.warning("Job %s standby checkpoint failed: %s", job_id, exc)
+
+
+def _type_entry(entry, instance_type):
+    """Per-type price/risk entry; older single-type entries are the type."""
+    return ((entry or {}).get("types") or {}).get(instance_type) or entry or {}
+
+
+def _event_deadline(event):
+    raw = (getattr(event, "payload", None) or {}).get("absolute_deadline")
+    return raw or "9999"  # ISO-8601 UTC strings sort chronologically
+
+
 def _interruption_event(job, region, doc, context):
     if doc is None or doc.get("kind") == "rebalance":
         return None
@@ -1040,13 +1105,19 @@ def run_iteration(context):
 
     if "assigned_prices" in context.values:
         prices = context.values["assigned_prices"]
+        price_sample = context.values["assigned_price_sample"]
     elif price_cache["data"] and now - price_cache["ts"] < PRICE_CACHE_TTL:
         prices = price_cache["data"]
+        price_sample = price_cache["ts"]
     else:
         prices = watcher.poll()
         price_cache = {"ts": now, "data": prices}
+        price_sample = now
 
-    log.info("Prices: %s", {r: round(v["price"], 5) for r, v in prices.items()})
+    log.info("Prices: %s", {
+        r: round(p, 5) if (p := usable_price(v)) is not None else v.get("error", "unavailable")
+        for r, v in prices.items()
+    })
     if not context.values.get("assigned_job") and getattr(
         watcher, "risk_provider", None
     ):
@@ -1094,6 +1165,8 @@ def run_iteration(context):
         jobs = queues.poll(jobs, registry, _cpr_lease.assert_fresh)
 
     dispatcher = context.values.get("dispatcher")
+    # Per-job sample state must exist before copying the context for a tick.
+    context.values.setdefault("favorable_samples", {})
     if dispatcher is not None:
         from orchestrator.runtime_context import RuntimeContext
 
@@ -1103,18 +1176,25 @@ def run_iteration(context):
             return _read_job_notice(job, context)
 
         notices = dispatcher.notices(jobs, notice)
+        work = []
         for item in jobs:
-            job_id = item["job_id"]
-            notice_doc = notices.get(job_id)
+            notice_doc = notices.get(item["job_id"])
             interruption = _interruption_event(
                 item, item.get("region") or args.current_region, notice_doc, context,
             )
+            work.append((item, notice_doc, interruption))
+        # O7: interrupted jobs go first, earliest provider deadline first, so a
+        # pool-wide reclaim takes emergency slots in deadline order.
+        work.sort(key=lambda w: (w[2] is None, _event_deadline(w[2])))
+        for item, notice_doc, interruption in work:
+            job_id = item["job_id"]
             values = {
                 **context.values,
                 "dispatcher": None,
                 "execution_dispatcher": dispatcher,
                 "assigned_job": job_id,
                 "assigned_prices": prices,
+                "assigned_price_sample": price_sample,
                 "notice_document": notice_doc,
             }
             child = RuntimeContext(values, context.wall_clock)
@@ -1128,13 +1208,21 @@ def run_iteration(context):
         return True
 
     for job in jobs:
-        _run_job_iteration(context, job, prices, now)
+        _run_job_iteration(context, job, prices, now, price_sample)
 
     context.values.update(price_cache=price_cache, last_reconcile=last_reconcile)
     return True
 
 
-def _run_job_iteration(context, job, prices, now):
+def _relative_speed(definition):
+    """Pool throughput relative to a baseline (ADR-026); 1.0 when unstated."""
+    speed = (definition or {}).get("relative_speed", 1.0)
+    if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not 0 < speed < float("inf"):
+        return 1.0
+    return float(speed)
+
+
+def _run_job_iteration(context, job, prices, now, price_sample):
     """Evaluate and execute one job using the current tick snapshot."""
     _pending_attempt = context.values["_pending_attempt"]
     _tele_attempt = context.values["_tele_attempt"]
@@ -1232,15 +1320,26 @@ def _run_job_iteration(context, job, prices, now):
 
     workload_type = job.get("workload_type", "medium")
     execution_epoch = job.get("execution_epoch", 0)
-    current_price = prices.get(current_region, {}).get("price")
-    candidate_prices = {
-        r: p["price"] for r, p in prices.items() if r != current_region
-    }
+    # D1: an errored, missing or non-positive price is no evidence. The source
+    # then skips economics (below); a candidate region is simply not offered.
+    # O6/O8: the source is priced as its own pool (instance type and AZ).
+    source_pool_id = job.get("pool_id") or f"pool-{current_region}-{instance_type}"
+    try:
+        source_def = pool_store.get_pool(source_pool_id)["definition"]
+    except Exception:
+        source_def = {}
+    source_type = source_def.get("instance_type", instance_type)
+    source_zone = source_def.get("availability_zone", "")
+    current_price = pool_price(
+        prices.get(current_region, {}), source_type, source_zone, pick=min
+    )
     job, regime, _active_interruption = _job_regime(job, current_region, context)
     if regime is None:
         return
+    if regime == MigrationRegime.PROACTIVE and job.get("state") == "RUNNING":
+        _take_standby_checkpoint(context, job, log)
 
-    interruption_risk = prices.get(current_region, {}).get(
+    interruption_risk = _type_entry(prices.get(current_region, {}), source_type).get(
         "interruption_probability", UNKNOWN_INTERRUPTION_RISK
     )
     has_source_risk = interruption_risk is not UNKNOWN_INTERRUPTION_RISK
@@ -1267,11 +1366,17 @@ def _run_job_iteration(context, job, prices, now):
             if job.get("progress_observed_at")
             else utc_now(),
             observation_confidence=job.get("observation_confidence", 0.5),
+            # Without the worker's timestamp the controller clock stands in;
+            # mark it so the estimator never measures a rate from it (ADR-025).
+            source="worker" if job.get("progress_observed_at") else "untimestamped",
         )
 
     workload_estimate = estimator.estimate(
         job_id, execution_epoch, workload_type, observation
     )
+    _ratio = estimator.restore_rate_ratio(job_id, execution_epoch)
+    if _ratio is not None:
+        history.record_restore_rate(job_id, execution_epoch, _ratio)
 
     # PA-10: requirements come from the job's workload contract
     # (spotctl admission), not a fixed fabrication.
@@ -1280,14 +1385,25 @@ def _run_job_iteration(context, job, prices, now):
     # Candidate pools: registry definitions are authoritative;
     # per-tick construction only fills gaps for unregistered
     # regions, then persists them (never silently invents).
+    # O6: every registered pool is a candidate, including other instance
+    # types and other zones of the source region, except the source's own
+    # capacity pool.
     candidate_pools = {}
     definitions = {}
-    for r, price in candidate_prices.items():
-        pool_id = f"pool-{r}-{instance_type}"
-        try:
-            definition = pool_store.get_pool(pool_id)["definition"]
-        except KeyError:
+    candidate_prices = {}
+    for record in pool_store.list_pools():
+        pool_id, definition = record["pool_id"], record["definition"]
+        r = definition.get("region")
+        itype = definition.get("instance_type")
+        zone = definition.get("availability_zone", "")
+        if pool_id == source_pool_id or (
+            r == current_region and itype == source_type and zone in ("", source_zone)
+        ):
             continue
+        price = pool_price(prices.get(r, {}), itype, zone)
+        if price is None:
+            continue
+        candidate_prices[pool_id] = price
         if not re.fullmatch(
             r"sha256:[0-9a-f]{64}", definition.get("runtime_artifact_digest") or ""
         ):
@@ -1344,9 +1460,15 @@ def _run_job_iteration(context, job, prices, now):
     )
     pricing_config = context.values.get("cfg", {}).get("raw", {}).get("checkpoint_economics")
     candidate_analyses = []
+    # ADR-026: measured failure rate once enough outcomes exist, else config.
+    failure_rate = history.observed_failure_rate(evaluator.failure_rate_min_samples)
+    source_speed = _relative_speed(source_def)
+    # ADR-027: measured migration cost from fleet history, when there is enough.
+    cutover_p95 = history.cutover_p95(workload_estimate.checkpoint_size_estimate_bytes)
+    restore_slowdown = history.restore_slowdown_p95()
     for r in emergency_pools:
         target_region = candidate_pools[r].region
-        target_price = prices[target_region]
+        target_price = _type_entry(prices[target_region], definitions[r].get("instance_type"))
         risk = target_price.get("interruption_probability", UNKNOWN_INTERRUPTION_RISK)
         pricing = checkpoint_pricing(pricing_config, current_region, target_region)
         if (stay_analysis is None or risk is UNKNOWN_INTERRUPTION_RISK or pricing is None
@@ -1358,12 +1480,15 @@ def _run_job_iteration(context, job, prices, now):
         pricing_inputs, pricing_evidence = pricing
         ca = evaluator.evaluate_candidate(
             current_price,
-            target_price["price"],
+            candidate_prices[r],
             workload_estimate,
             risk,
             checkpoint_size_bytes=workload_estimate.checkpoint_size_estimate_bytes,
             checkpoint_duration_seconds=workload_estimate.checkpoint_duration_estimate_seconds,
-            transfer_duration_seconds=definitions[r].get("transfer_seconds", 60.0),
+            transfer_bytes_per_second=definitions[r].get("transfer_bytes_per_second"),
+            speed_ratio=restore_slowdown * source_speed / _relative_speed(definitions[r]),
+            migration_failure_rate=failure_rate,
+            cutover_seconds=cutover_p95,
             provision_duration_seconds=definitions[r].get(
                 "provision_seconds", 120.0
             ),
@@ -1388,11 +1513,14 @@ def _run_job_iteration(context, job, prices, now):
             "checkpoint_size_bytes": workload_estimate.checkpoint_size_estimate_bytes,
             "target_risk_source": target_price.get("risk_source"),
             "target_risk_observed_at": target_price.get("risk_observed_at"),
+            "cutover_seconds": cutover_p95,
+            "cutover_basis": "history_p95" if cutover_p95 is not None else "pool_defaults",
+            "restore_slowdown_factor": restore_slowdown,
         }
         ca.target_pool_id = r
         candidate_analyses.append(ca)
 
-    _cooldown_cfg = policy.arbitrage.config.cooldown_seconds
+    _cooldown_cfg = _effective_cooldown(context)
     _last = last_migration_ts.get(job_id)
     _cooldown_left = max(0.0, _cooldown_cfg - (now - _last)) if _last else 0.0
 
@@ -1480,13 +1608,22 @@ def _run_job_iteration(context, job, prices, now):
     # Use only eligible placement candidates, and reset on an evidence gap.
     favorable = False
     if regime == MigrationRegime.ARBITRAGE and stay_analysis and candidate_analyses:
-        best_saving = max(c.cost_breakdown.expected_savings for c in candidate_analyses)
+        # The policy judges placement's top candidate; count the same one.
+        best_saving = candidate_analyses[0].cost_breakdown.expected_savings
         stay_cost = max(stay_analysis.cost_breakdown.expected_total_cost, 0.001)
         favorable = (
             best_saving > 0
             and best_saving / stay_cost >= policy.arbitrage.savings_threshold(workload_type)
         )
-    favorable_streaks[job_id] = favorable_streaks.get(job_id, 0) + 1 if favorable else 0
+    # D2: a streak step needs a *new* price sample. Ticks run every few
+    # seconds while prices are cached for PRICE_CACHE_TTL, so counting ticks
+    # let one cached sample satisfy min_favorable_observations by itself.
+    samples = context.values["favorable_samples"]
+    if not favorable:
+        favorable_streaks[job_id] = 0
+    elif samples.get(job_id) != price_sample:
+        favorable_streaks[job_id] = favorable_streaks.get(job_id, 0) + 1
+        samples[job_id] = price_sample
 
     decision, feasibility, absolute_deadline = _decide_migration(
         context, job_id, workload_type, regime, _active_interruption, workload_estimate,
@@ -1544,6 +1681,30 @@ def _decide_migration(
                 )
             except Exception as exc:
                 log.warning("Job %s feasibility failed for %s: %s", job_id, _r, exc)
+        # O3: with a standby checkpoint (taken on a rebalance), the source
+        # needs to survive no dump at all; the coordinator falls back to it
+        # when a fresh dump does not fit.
+        from orchestrator.checkpoint_manager import standby_checkpoint
+
+        if standby_checkpoint(
+            checkpoint_store, job_id, workload_estimate.execution_epoch
+        ) is not None:
+            _standby_steps = [
+                replace(s, estimated_seconds=0.0, confidence=1.0)
+                if s.name in ("checkpointing", "persisting") else s
+                for s in _plan_steps
+            ]
+            for _r in emergency_pools:
+                _f = _feas_by_pool.get(_r)
+                if getattr(getattr(_f, "status", None), "value", None) == "FEASIBLE":
+                    continue
+                try:
+                    _feas_by_pool[_r] = feasibility_engine.evaluate(
+                        workload_estimate, compat_assessments[_r],
+                        ready_assessments[_r], _deadline, _standby_steps,
+                    )
+                except Exception as exc:
+                    log.warning("Job %s standby feasibility failed for %s: %s", job_id, _r, exc)
         _allow_cold = bool(
             getattr(getattr(policy, "recovery", None), "config", None) is not None
             and getattr(policy.recovery.config, "allow_cold_restart", False)
@@ -1666,7 +1827,7 @@ def _execute_migration_decision(
     if (
         regime != MigrationRegime.EMERGENCY
         and last_ts
-        and (now - last_ts) < args.cooldown_seconds
+        and (now - last_ts) < _effective_cooldown(context)
     ):
         log.info("Job %s cooldown active; skipping migration", job_id)
         return
@@ -1811,10 +1972,22 @@ def _execute_migration_decision(
                 # a replan signal get bounded successor attempts.
                 # Post-fence outcomes never reach here with a signal
                 # (forward recovery owns them).
-                _signal = _replan_mod.replan_signal_for(execution_state)
-                if not s16 and _signal is not None and _replan_mod.budget_remaining(
-                    _replan_counts, plan.migration_id, _max_replans
-                ):
+                # Each failed successor may itself be replanned, up to
+                # retry.max_replans successors per migration attempt.
+                _current, _state = plan, execution_state
+                while not s16 or getattr(_state, "retry_checkpoint_id", None):
+                    _signal = _replan_mod.replan_signal_for(_state)
+                    if _signal is None or not _replan_mod.budget_remaining(
+                        _replan_counts, plan.migration_id, _max_replans
+                    ):
+                        break
+                    retry_checkpoint = getattr(_state, "retry_checkpoint_id", None)
+                    if not retry_checkpoint and not _emergency_replan_can_fit(_current):
+                        log.warning(
+                            "Job %s emergency replan skipped: deadline cannot fit "
+                            "checkpoint and persist again", job_id,
+                        )
+                        break
                     _attempt = _replan_mod.note_replan(
                         _replan_counts, plan.migration_id
                     )
@@ -1826,34 +1999,45 @@ def _execute_migration_decision(
                             job_id, execution_epoch, workload_type, None
                         )
                         _successor = planner.create_successor_plan(
-                            plan, f"{_signal}#{_attempt}", _fresh_estimate
+                            _current, f"{_signal}#{_attempt}", _fresh_estimate,
+                            checkpoint_id=retry_checkpoint or _current.checkpoint_id,
+                            reuse_checkpoint=bool(retry_checkpoint),
                         )
-                        _successor.pid = job.get("pid")
-                        _successor.source_host = job.get("public_ip")
                         history.record_start(
                             _successor, decision, _chosen_analysis, None
                         )
                         _admit_plan_to_store(plan_store, _successor, log)
-                        _succ_state = executor.execute_plan(
-                            _successor, lambda old, new: on_state_change(old, new, _successor.migration_id)
+                        _state = executor.execute_plan(
+                            _successor,
+                            lambda old, new, _mid=_successor.migration_id: on_state_change(
+                                old, new, _mid
+                            ),
                         )
-                        if _succ_state.current_state.value == "SUCCESS":
-                            history.record_completion(
-                                _successor.migration_id, "SUCCESS"
-                            )
-                            _mark_plan_outcome(
-                                plan_store, _successor, "SUCCEEDED", log
-                            )
-                            last_migration_ts[job_id] = time.time()
-                        else:
-                            history.record_completion(
-                                _successor.migration_id, "FAILED", str(_succ_state)
-                            )
-                            _mark_plan_outcome(
-                                plan_store, _successor, "FAILED", log
-                            )
                     except Exception as exc:
                         log.warning("Job %s replan attempt failed: %s", job_id, exc)
+                        break
+                    if retry_checkpoint and _state.checkpoint_reused:
+                        try:
+                            _mark_plan_outcome(plan_store, _current, "FAILED", log)
+                        except Exception:
+                            log.exception("Job %s predecessor outcome remains unresolved", job_id)
+                    _current = _successor
+                    _outcome = _state.current_state.value
+                    if _outcome == "SUCCESS":
+                        history.record_completion(_successor.migration_id, "SUCCESS")
+                        _mark_plan_outcome(plan_store, _successor, "SUCCEEDED", log)
+                        last_migration_ts[job_id] = context.wall_clock()
+                        if _active_interruption is not None:
+                            _seen_interruptions.add(_active_interruption.event_id)
+                        break
+                    if _outcome in ("ABORTED", "SUPERSEDED"):
+                        history.record_completion(_successor.migration_id, _outcome)
+                        _mark_plan_outcome(plan_store, _successor, _outcome, log)
+                    else:
+                        history.record_completion(
+                            _successor.migration_id, "FAILED", str(_state)
+                        )
+                        _mark_plan_outcome(plan_store, _successor, "FAILED", log)
 
         finally:
             migration_limiter.release()
@@ -1893,8 +2077,9 @@ def main():
     parser.add_argument(
         "--cooldown-seconds",
         type=int,
-        default=COOLDOWN_SECONDS,
-        help=f"Min seconds between migrations for a job (default {COOLDOWN_SECONDS // 3600}h)",
+        default=None,
+        help="Min seconds between elective migrations for a job; overrides the "
+        "baseline policy.cooldown_seconds (default: that baseline value)",
     )
     parser.add_argument(
         "--health-port",
@@ -2001,13 +2186,24 @@ def main():
     placement_policy = PlacementPolicy.load_from_file("config/placement_policy.yaml")
     placement_engine = PlacementEngine(placement_policy)
     feasibility_engine = RecoveryFeasibilityEngine()
-    evaluator = CostRiskEvaluator()
     try:
         from orchestrator.config_loader import load_v2_baseline
 
         _base = load_v2_baseline()
         _pol = _base.get("policy", {})
         _sj = _base.get("short_job", {})
+        _rw = _base.get("remaining_work", {})
+        _cm = _base.get("cost_model", {})
+        evaluator = CostRiskEvaluator(
+            transfer_bytes_per_second=float(_cm.get("assumed_transfer_bytes_per_second", 62_500_000)),
+            interruption_loss_seconds=float(_cm.get("interruption_loss_seconds", 1800)),
+            migration_failure_rate=float(_cm.get("migration_failure_rate", 0.05)),
+            failure_rate_min_samples=int(_cm.get("min_failure_rate_samples", 20)),
+            price_stability_window_seconds=(
+                None if _cm.get("price_stability_window_seconds", 86400) is None
+                else float(_cm.get("price_stability_window_seconds", 86400))
+            ),
+        )
         policy = PolicyEngine(
             ArbitragePolicyConfig(
                 min_savings_margin=float(_pol.get("min_savings_margin", 0.10)),
@@ -2026,6 +2222,12 @@ def main():
                 medium_required_savings_fraction=float(
                     _sj.get("medium_required_savings_fraction", 0.20)
                 ),
+                min_remaining_work_observations=int(_rw.get("min_observations", 3)),
+                min_remaining_work_window_seconds=float(
+                    _rw.get("min_window_seconds", 120)
+                ),
+                min_remaining_work_confidence=float(_rw.get("min_confidence", 0.5)),
+                max_remaining_work_age_seconds=float(_rw.get("max_age_seconds", 300)),
                 policy_version="v3",
             )
         )
@@ -2108,6 +2310,10 @@ def main():
     # on restart (Risk Model feedback loop starved).
     history.storage = history_store
     pool_store = PoolRegistryStore(dynamodb_resource=dynamodb_resource)
+    # O6: price every registered pool's instance type, not only the default.
+    watcher.types_provider = lambda: {
+        p["definition"]["instance_type"] for p in pool_store.list_pools()
+    }
     if args.migrate:
         from pathlib import Path
 
@@ -2412,6 +2618,10 @@ def main():
             ),
             pool_reservations=PoolReservations(dynamodb_resource=dynamodb_resource),
             target_containment_probe=_target_contained,
+            source_instance_state=infrastructure_monitor.get_instance_state,
+            target_readiness_hook=lambda state, check: live_readiness.wait_for_worker(
+                state, check
+            ),
         )
 
     # NOTE: only the `_wired_coordinator()` instance below executes plans;
@@ -2670,9 +2880,10 @@ def main():
         checkpoint_kms,
         cfg.get("key_name") or cfg.get("ssh_key_name"),
     )
-    dispatcher = JobDispatcher(
-        workers=max(8, args.max_concurrent_migrations), emergency_workers=2
-    )
+    # O7: every job this controller runs may be reclaimed at once (AWS often
+    # reclaims a whole pool), so the emergency lane is as wide as the job lane.
+    _lane = max(8, args.max_concurrent_migrations)
+    dispatcher = JobDispatcher(workers=_lane, emergency_workers=_lane)
     lifecycle = JobLifecycle(
         registry,
         _transport_for,
@@ -2694,7 +2905,7 @@ def main():
             "background_maintenance": background_maintenance,
             "emergency_rate_limiter": TokenBucketRateLimiter(
                 max_per_hour=120,
-                max_concurrent=args.max_concurrent_migrations,
+                max_concurrent=_lane,
                 min_interval_seconds=0,
             ),
             "_cpr_lease": _cpr_lease,

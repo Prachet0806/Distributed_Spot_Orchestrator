@@ -18,6 +18,7 @@ from orchestrator.migration_coordinator import (
 )
 from orchestrator.policy_engine import MigrationRegime
 from orchestrator.worker_execution import CheckpointDataPath, WorkerExecution
+from tests.test_execution_kernel import _plan
 from worker import artifact_verify
 
 
@@ -259,7 +260,7 @@ def test_emergency_parallel_work_keeps_lifecycle_on_coordinator_thread():
     barrier = threading.Barrier(2)
     coordinator = MigrationCoordinator(None, None, None, None, None, None)
     coordinator._execution_state = MigrationExecutionState(
-        plan=SimpleNamespace(migration_id="m1"),
+        plan=_plan(regime=MigrationRegime.EMERGENCY),
         current_state=MigrationState.PRECHECKING,
     )
     coordinator._execute_checkpointing = lambda: barrier.wait(timeout=2)

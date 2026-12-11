@@ -1,4 +1,12 @@
-"""Measure paired CRIU workload completion times on a pinned Linux runner."""
+"""Measure paired CRIU workload completion times on a pinned Linux runner.
+
+CP4 (ADR-027) asks whether migrations the policy would approve pay back.
+Each pair's cost is predicted only from earlier pairs (P95 of their added
+time), as the controller predicts it from history. A pair is approved when
+the work left at the decision point covers that cost within the overhead
+limit; it paid back when its real added time did. Pairs the rule would
+refuse are reported as must-defer and are not judged.
+"""
 
 import argparse
 import json
@@ -10,22 +18,54 @@ from pathlib import Path
 
 CP4_MINIMUM_PAIRS = 20
 COMPLETION_OVERHEAD_LIMIT = 0.20
+WARMUP_PAIRS = 5  # history needed before a cost prediction exists
+PAYBACK_RATE_REQUIRED = 0.95
+
+
+def p95(values):
+    ordered = sorted(values)
+    return ordered[math.ceil(0.95 * len(ordered)) - 1]
+
+
+def judge(pairs):
+    """Annotate pairs in run order with the payback verdict."""
+    for index, pair in enumerate(pairs):
+        earlier = [p["added_seconds"] for p in pairs[:index]]
+        predicted = p95(earlier) if len(earlier) >= WARMUP_PAIRS else None
+        remaining = pair["remaining_seconds"]
+        pair["predicted_cost_seconds"] = predicted
+        pair["approved"] = predicted is not None and remaining * COMPLETION_OVERHEAD_LIMIT >= predicted
+        pair["paid_back"] = pair["added_seconds"] <= remaining * COMPLETION_OVERHEAD_LIMIT
 
 
 def write_report(output, report):
     pairs = report["pairs"]
     report["sample_count"] = len(pairs)
+    judge(pairs)
+    approved = [pair for pair in pairs if pair["approved"]]
+    refused = [pair for pair in pairs if pair["predicted_cost_seconds"] is not None and not pair["approved"]]
+    report["approved_pairs"] = len(approved)
+    report["must_defer_pairs"] = len(refused)
+    report["payback_rate"] = (
+        sum(pair["paid_back"] for pair in approved) / len(approved) if approved else None
+    )
+    # Would the refused migrations really have failed to pay back?
+    report["must_defer_correct"] = sum(not pair["paid_back"] for pair in refused)
     if pairs:
         overheads = sorted(pair["overhead"] for pair in pairs)
         report["median_overhead"] = statistics.median(overheads)
-        report["p95_overhead"] = overheads[math.ceil(0.95 * len(overheads)) - 1]
-        for field in ("baseline_seconds", "migration_seconds", "added_seconds", "overhead"):
+        report["p95_overhead"] = p95(overheads)
+        for field in ("baseline_seconds", "migration_seconds", "added_seconds", "overhead",
+                      "remaining_seconds"):
             samples = [pair[field] for pair in pairs]
             report[f"{field}_spread"] = {
                 "min": min(samples), "median": statistics.median(samples), "max": max(samples),
             }
-    report["passed"] = report["complete"] and report["p95_overhead"] <= COMPLETION_OVERHEAD_LIMIT
-    report["cp4_profile_passed"] = report["passed"] and len(pairs) >= CP4_MINIMUM_PAIRS
+    report["passed"] = (
+        report["complete"] and report["payback_rate"] is not None
+        and report["payback_rate"] >= PAYBACK_RATE_REQUIRED
+    )
+    report["cp4_profile_passed"] = report["passed"] and len(approved) >= CP4_MINIMUM_PAIRS
     temporary = output / "benchmark.json.tmp"
     temporary.write_text(json.dumps(report, indent=2))
     temporary.replace(output / "benchmark.json")
@@ -57,6 +97,8 @@ def main():
         "complete": False,
         "requested_pairs": args.pairs,
         "cp4_minimum_pairs": CP4_MINIMUM_PAIRS,
+        "warmup_pairs": WARMUP_PAIRS,
+        "payback_rate_required": PAYBACK_RATE_REQUIRED,
         "completion_overhead_limit": COMPLETION_OVERHEAD_LIMIT,
         "hardened_cli": args.hardened_cli,
         "ticks": args.ticks,
@@ -91,7 +133,7 @@ def main():
                         stdout=log,
                         stderr=subprocess.STDOUT,
                         check=True,
-                        timeout=args.ticks * (0.02 + args.work_per_tick / 2_000_000) + 240,
+                        timeout=2 * args.ticks * (0.02 + args.work_per_tick / 2_000_000) + 300,
                     )
                 samples[kind] = json.loads(
                     (directory / "linux-evidence.json").read_text()
@@ -103,7 +145,10 @@ def main():
             base, migrated = (
                 samples[k]["completion_seconds"] for k in ("baseline", "migration")
             )
+            remaining = base - samples["migration"]["migration_started_seconds"]
             pair = {
+                "remaining_seconds": remaining,
+                "overhead_vs_remaining": (migrated - base) / remaining,
                 "baseline_seconds": base,
                 "migration_seconds": migrated,
                 "added_seconds": migrated - base,

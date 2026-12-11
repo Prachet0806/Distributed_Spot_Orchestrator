@@ -51,6 +51,34 @@ def compute_absolute_deadline(
     return effective_at + timedelta(seconds=float(window_seconds) - wan - skew)
 
 
+# Steps the source instance must survive. Once the checkpoint is durable the
+# job is recoverable from storage even if the provider reclaims the source:
+# provisioning runs alongside these, and transfer, restore, fencing (which then
+# only has to prove the source is dead), validation and activation may finish
+# after the deadline. This is the single deadline model shared by feasibility,
+# planning and the coordinator's budget gate.
+DEADLINE_BOUND_STEPS = ("prechecking", "checkpointing", "persisting")
+
+
+def deadline_critical_seconds(durations, completed=()) -> float:
+    """Seconds of deadline-bound work still to do.
+
+    ``durations`` maps step name to estimated seconds (None = unknown).
+    Completed steps are skipped. An unknown pending step makes the result
+    infinite, so callers fail closed.
+    """
+    done = {name.lower() for name in completed}
+    total = 0.0
+    for name in DEADLINE_BOUND_STEPS:
+        if name in done:
+            continue
+        seconds = durations.get(name)
+        if seconds is None:
+            return float("inf")
+        total += float(seconds)
+    return total
+
+
 def remaining_budget_seconds(
     absolute_deadline: datetime | None, now: datetime | None = None
 ) -> float | None:

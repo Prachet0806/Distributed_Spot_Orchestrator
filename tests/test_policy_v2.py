@@ -1,6 +1,6 @@
 """Phase 1b: V2 policy — hysteresis, short-job, overhead ceiling, recovery."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -38,7 +38,17 @@ from orchestrator.recovery_feasibility import (
 from orchestrator.workload_estimator import WorkloadEstimate
 
 
-def _est(remaining, conf=0.8):
+def _est(remaining, conf=0.8, **evidence):
+    """Estimate with measured remaining-work evidence unless overridden."""
+    now = datetime.now(timezone.utc)
+    measured = dict(
+        remaining_runtime_basis="measured_rate",
+        remaining_runtime_lower_bound_seconds=remaining,
+        rate_observation_count=5,
+        rate_window_seconds=600.0,
+        observed_at=now,
+    )
+    measured.update(evidence)
     return WorkloadEstimate(
         job_id="j1",
         execution_epoch=1,
@@ -48,10 +58,11 @@ def _est(remaining, conf=0.8):
         prediction_confidence=conf,
         checkpoint_size_estimate_bytes=10 * 1024**2,
         checkpoint_duration_estimate_seconds=10.0,
-        estimated_at=datetime.utcnow(),
+        estimated_at=now,
         estimator_version="v",
         model_version="v",
         observation_snapshot_version="1",
+        **measured,
     )
 
 
@@ -129,7 +140,7 @@ def test_checkpoint_retention_and_recovery_cost_change_migration_economics():
     evaluator = CostRiskEvaluator()
     estimate = _est(7200)
     base = dict(
-        checkpoint_size_bytes=1024**3, upload_transfer_cost_per_gb=0.02,
+        checkpoint_size_bytes=10**9, upload_transfer_cost_per_gb=0.02,  # 1 billed GB
         download_transfer_cost_per_gb=0.01, storage_cost_per_gb_month=0.03,
     )
     inexpensive = evaluator.evaluate_candidate(

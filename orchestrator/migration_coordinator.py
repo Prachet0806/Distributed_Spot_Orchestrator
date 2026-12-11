@@ -1,14 +1,15 @@
-from common_time import as_utc, utc_now
 import concurrent.futures
 import logging
 import time
-from threading import RLock
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import Enum
+from threading import RLock
 from typing import Any
 
+from common_time import as_utc, utc_now
+from orchestrator.deadlines import DEADLINE_BOUND_STEPS, deadline_critical_seconds
 from orchestrator.migration_planner import (
     MigrationPlan,
     MigrationPlanner,
@@ -24,6 +25,7 @@ from orchestrator.step_retry import (
     should_retry,
     spec_for,
 )
+from orchestrator.worker_controller import WorkerControlRefused
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +83,11 @@ class MigrationExecutionState:
     pool_slot_held: bool = False  # Track C3: per-pool concurrency slot
     source_snapshot: dict | None = None
     rollback_verified: bool = False
+    checkpoint_reused: bool = False
+    retry_checkpoint_id: str | None = None
+    # Emergency: seconds left before the provider deadline when the checkpoint
+    # became durable. Negative means the deadline-bound work overran.
+    deadline_remaining_at_durable: float | None = None
 
 
 # MigrationState -> PlanStepType name for plan_store tracking.
@@ -170,6 +177,8 @@ class MigrationCoordinator:
         checkpoint_data_path=None,
         rollback_source=None,
         target_containment_probe=None,
+        source_instance_state=None,
+        target_readiness_hook=None,
     ):
         self.operation_store = operation_store
         self.actuation_guard = actuation_guard
@@ -178,6 +187,8 @@ class MigrationCoordinator:
         self.checkpoint_data_path = checkpoint_data_path
         self.rollback_source = rollback_source
         self.target_containment_probe = target_containment_probe
+        self.source_instance_state = source_instance_state
+        self._target_readiness_hook = target_readiness_hook
         self.registry = registry
         self.provisioner = provisioner
         self.checkpoint_manager = checkpoint_manager
@@ -213,8 +224,11 @@ class MigrationCoordinator:
     def _build_state_machine(self) -> dict:
         return {
             MigrationState.PLANNED: {"next": MigrationState.PRECHECKING},
+            # "elective" edges: arbitrage/proactive plans provision first (O1):
+            # PRECHECKING -> PROVISIONING -> CHECKPOINTING -> PERSISTING -> TRANSFERRING.
             MigrationState.PRECHECKING: {
                 "next": MigrationState.CHECKPOINTING,
+                "elective": MigrationState.PROVISIONING,
                 "abort": MigrationState.ABORTING,
             },
             MigrationState.CHECKPOINTING: {
@@ -224,11 +238,13 @@ class MigrationCoordinator:
             },
             MigrationState.PERSISTING: {
                 "next": MigrationState.PROVISIONING,
+                "elective": MigrationState.TRANSFERRING,
                 "abort": MigrationState.ABORTING,
                 "retry": MigrationState.PERSISTING,
             },
             MigrationState.PROVISIONING: {
                 "next": MigrationState.TRANSFERRING,
+                "elective": MigrationState.CHECKPOINTING,
                 "abort": MigrationState.ABORTING,
                 "retry": MigrationState.PROVISIONING,
             },
@@ -360,10 +376,13 @@ class MigrationCoordinator:
 
         dependencies = {
             "persisting": {"checkpointing"},
-            "provisioning": set() if plan.is_emergency() else {"persisting"},
+            "provisioning": set(),
             "transferring": {"persisting", "provisioning"},
             "restoring": {"transferring"},
         }
+        # Elective plans now provision before the dump (O1), but plans saved
+        # under the old order (dump first) must still resume, so checkpointing
+        # does not require provisioning here; the runner skips finished steps.
         if any(not dependencies.get(name, set()).issubset(receipts) for name in receipts):
             raise MigrationFailed("resume receipts do not form a valid dependency frontier")
         self._verify_resume_context(plan, context, receipts)
@@ -479,7 +498,7 @@ class MigrationCoordinator:
             }
             self._transition_to(MigrationState.FAILED, "Plan expired")
             current = (self._get_job(plan.job_id) or {}).get("state")
-            if current is not None and current != "RUNNING":
+            if not plan.reuse_checkpoint and current is not None and current != "RUNNING":
                 try:
                     self._job_transition_safe(plan, "RUNNING")
                 except MigrationFailed:
@@ -497,8 +516,10 @@ class MigrationCoordinator:
                     expected_epoch=plan.execution_epoch,
                     active_migration_id=plan.migration_id, s16_preemption=None,
                 )
+        if plan.reuse_checkpoint:
+            self._claim_checkpoint_retry(plan)
         try:
-            if current is None:
+            if current is None and not plan.reuse_checkpoint:
                 self._job_transition_safe(
                     plan,
                     "MIGRATING",
@@ -512,17 +533,34 @@ class MigrationCoordinator:
             if "restoring" in getattr(self, "_resume_completed", ()):
                 self._publish_execution_context()
 
-            if plan.regime == MigrationRegime.EMERGENCY:
+            if plan.reuse_checkpoint:
+                self._transition_to(MigrationState.PROVISIONING, on_state_change)
+                self._time_phase("provisioning", self._execute_provisioning)
+            elif plan.regime == MigrationRegime.EMERGENCY:
                 self._execute_emergency_preparation(plan, on_state_change)
             else:
+                # O1: elective plans have no provider deadline, so launch and
+                # register the target while the source keeps running. The
+                # dump (--leave-stopped) freezes the workload only after the
+                # allocated target is ready. Recheck cancellation, preemption
+                # and expiry after waiting for the worker's bootstrap.
+                self._transition_to(MigrationState.PROVISIONING, on_state_change)
+                self._time_phase("provisioning", self._execute_provisioning)
+
+                if self._target_readiness_hook is not None:
+                    self._time_phase(
+                        "target_readiness",
+                        lambda: self._target_readiness_hook(
+                            self._execution_state,
+                            lambda: self._final_gate(plan, "CHECKPOINT"),
+                        ),
+                    )
+                self._final_gate(plan, "CHECKPOINT")
                 self._transition_to(MigrationState.CHECKPOINTING, on_state_change)
                 self._time_phase("checkpointing", self._execute_checkpointing)
 
                 self._transition_to(MigrationState.PERSISTING, on_state_change)
-                self._time_phase("persisting", self._execute_persisting)
-
-                self._transition_to(MigrationState.PROVISIONING, on_state_change)
-                self._time_phase("provisioning", self._execute_provisioning)
+                self._time_phase("persisting", self._persist_and_prestage)
 
             self._final_gate(plan, "TRANSFER")
             self._transition_to(MigrationState.TRANSFERRING, on_state_change)
@@ -599,7 +637,11 @@ class MigrationCoordinator:
                 "emergency_phase_timing migration_id=%s phase=%s predicted_seconds=%s actual_seconds=%.3f",
                 plan.migration_id, phase, predicted.get(phase), actual,
             )
-        remaining = self._deadline_remaining(plan)
+        # The deadline bounds the deadline-bound steps only, so judge it when
+        # the checkpoint became durable; before that, judge it now.
+        remaining = state.deadline_remaining_at_durable
+        if remaining is None:
+            remaining = self._deadline_remaining(plan)
         admitted = state.deadline_budget_admitted
         margin_consumed = remaining is not None and remaining < plan.safety_margin_seconds
         deadline_missed = remaining is not None and remaining < 0
@@ -647,7 +689,6 @@ class MigrationCoordinator:
         self._check_plan_validity(plan)
         self._verify_candidate_readiness(plan.target_pool_id)
         self._verify_ownership(plan.job_id, plan.execution_epoch)
-        self._check_deadline_budget(plan)
 
     def _execute_emergency_preparation(self, plan, on_state_change):
         """CHECKPOINT→PERSIST ∥ PROVISION, join ALL_SUCCEEDED at TRANSFER."""
@@ -658,8 +699,18 @@ class MigrationCoordinator:
 
         def _checkpoint_branch():
             try:
-                self._time_phase("checkpointing", self._execute_checkpointing)
-                self._time_phase("persisting", self._execute_persisting)
+                try:
+                    self._check_deadline_budget(plan)
+                    self._time_phase("checkpointing", self._execute_checkpointing)
+                    self._check_deadline_budget(plan)
+                    self._time_phase("persisting", self._execute_persisting)
+                except Exception as fresh_error:
+                    if not self._adopt_standby_checkpoint(plan):
+                        raise
+                    logger.warning(
+                        "Migration %s restores from the standby checkpoint: %s",
+                        plan.migration_id, fresh_error,
+                    )
             except Exception as e:  # noqa: BLE001 — collected for join
                 branch_errors["checkpoint"] = e
 
@@ -679,8 +730,11 @@ class MigrationCoordinator:
                 if state.provisioned and "checkpoint" in branch_errors:
                     self._terminate_target_best_effort()
             finally:
+                checkpoint_error = branch_errors.get("checkpoint")
+                if isinstance(checkpoint_error, DeadlineExceeded):
+                    raise checkpoint_error
                 first = next(iter(branch_errors.values()))
-                raise MigrationFailed(f"Emergency preparation branch failed: {first}")
+                raise MigrationFailed(f"Emergency preparation branch failed: {first}") from first
         # External work runs concurrently, but lifecycle state and callbacks
         # have one owner. Persist the joined context before transfer.
         self._transition_to(MigrationState.PERSISTING, on_state_change)
@@ -744,6 +798,8 @@ class MigrationCoordinator:
                 probe=probe,
                 default_code="CHECKPOINT_PERSIST_FAILED",
             )
+            if plan.regime == MigrationRegime.EMERGENCY:
+                state.deadline_remaining_at_durable = self._deadline_remaining(plan)
             self._complete_operation(op_id, result)
         except OperationUnknownError as e:
             self._fail_operation(op_id, str(e), unknown=True)
@@ -842,6 +898,42 @@ class MigrationCoordinator:
         except Exception as e:
             self._fail_operation(op_id, str(e))
             raise MigrationFailed(f"Provisioning failed: {e}")
+
+    def _persist_and_prestage(self):
+        """O8: send the local dump to the provisioned target while it uploads.
+
+        Transfer then only commits it; the target verifies every file against
+        the durable manifest, so a prestage failure just falls back to storage.
+        """
+        state = self._execution_state
+        prestage = getattr(self.checkpoint_data_path, "prestage", None)
+        local = next(
+            (
+                getattr(op.result, "local_path", None)
+                for op in state.operations
+                if op.step_name == "checkpointing" and op.status == "SUCCEEDED"
+            ),
+            None,
+        )
+        pinned = getattr(self.checkpoint_manager, "pinned_local", None)
+        if prestage is None or not local or not state.target_host or pinned is None:
+            return self._execute_persisting()
+        checkpoint_id = state.checkpoint_id
+        pinned.add(checkpoint_id)  # persist must not delete what is being sent
+        persisted = False
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            staged = pool.submit(prestage, checkpoint_id, local, state.target_host)
+            try:
+                self._execute_persisting()
+                persisted = True
+            finally:
+                try:
+                    staged.result()
+                except Exception as exc:
+                    logger.warning("Checkpoint prestage failed; transfer uses storage: %s", exc)
+                pinned.discard(checkpoint_id)
+                if persisted:
+                    self.checkpoint_manager.cleanup_local(checkpoint_id)
 
     def _execute_transferring(self):
         state = self._execution_state
@@ -996,30 +1088,12 @@ class MigrationCoordinator:
                 timeout=self.fencing_timeout_seconds,
                 op_id=op_id + "-invalidate",
             )
-            try:
-                self._run_with_timeout(
-                    lambda: self._fence_terminate_hook(plan),
-                    timeout=self.fencing_timeout_seconds,
-                    op_id=op_id + "-terminate",
-                )
-            except Exception:
-                # A lost terminate response is not permission to signal again.
-                # Only an explicit, identity-bound dead-process proof permits
-                # forward progress. None/unknown/transport failure stays gated.
-                if self._fence_verify is None:
-                    raise
-                proof = self._run_with_timeout(
-                    lambda: self._fence_verify(plan),
-                    timeout=self.fencing_timeout_seconds,
-                    op_id=op_id + "-resolve-terminate",
-                )
-                if proof is not True:
-                    raise
-            self._run_with_timeout(
-                lambda: self._fence_verify_hook(plan),
-                timeout=self.fencing_timeout_seconds,
-                op_id=op_id + "-verify",
-            )
+            source = self._confirm_source_exit(plan, op_id)
+            registry_check = {}
+            if source is not None:
+                if self.actuation_guard is not None:
+                    self.actuation_guard()
+                registry_check["expected_version"] = source["version"]
             # Confirmed fencing = epoch invalidation + verified termination.
             # Rotate the epoch now so the fenced source can never resume as
             # authoritative, even if validation fails afterwards.
@@ -1029,29 +1103,139 @@ class MigrationCoordinator:
                 ownership_change=True,
                 expected_epoch=state.expected_epoch,
                 active_migration_id=plan.migration_id,
+                **registry_check,
             )
             state.expected_epoch += 1
             state.fencing_confirmed = True
-            self._complete_operation(op_id, {"fenced": True})
+            evidence = {}
+            if source is not None:
+                evidence["source_termination"] = {
+                    "provider": "ec2",
+                    "instance_id": plan.source_instance_id,
+                    "region": plan.source_region,
+                    "state": "terminated",
+                }
+            self._complete_operation(op_id, {"fenced": True, **evidence})
             state.source_ownership = False
             state.target_ownership = True
             try:
-                self._audit("FENCE_CONFIRMED", execution_epoch=state.expected_epoch)
+                self._audit(
+                    "FENCE_CONFIRMED", execution_epoch=state.expected_epoch, **evidence
+                )
             except Exception as exc:
                 logger.error("FENCE_CONFIRMED audit write failed: %s", exc)
         except Exception as e:
             self._fail_operation(op_id, str(e))
             raise MigrationFailed(f"Fencing failed: {e}")
 
+    def _confirm_source_exit(self, plan, op_id):
+        try:
+            self._run_with_timeout(
+                lambda: self._fence_terminate_hook(plan),
+                timeout=self.fencing_timeout_seconds,
+                op_id=op_id + "-terminate",
+            )
+        except WorkerControlRefused:
+            raise
+        except Exception as exc:
+            # Verify the source independently when the signal outcome is uncertain.
+            logger.warning("Source terminate command did not complete: %s", exc)
+        try:
+            self._run_with_timeout(
+                lambda: self._fence_verify_hook(plan),
+                timeout=self.fencing_timeout_seconds,
+                op_id=op_id + "-verify",
+            )
+        except WorkerControlRefused:
+            raise
+        except Exception:
+            if (
+                plan.is_emergency()
+                and self.source_instance_state is not None
+                and "persisting" in self._deadline_bound_completed()
+            ):
+                source = self._run_with_timeout(
+                    lambda: self._confirm_reclaimed_source(plan),
+                    timeout=self.fencing_timeout_seconds,
+                    op_id=op_id + "-verify-provider",
+                )
+                if source is not None:
+                    return source
+            raise
+        return None
+
+    def _confirm_reclaimed_source(self, plan):
+        state = self._execution_state
+        source = self.registry.get(plan.job_id)
+        if (
+            not plan.source_instance_id
+            or not plan.source_region
+            or plan.source_instance_id == state.target_instance_id
+            or source["state"] != "MIGRATING"
+            or source.get("instance_id") != plan.source_instance_id
+            or source.get("region") != plan.source_region
+            or source.get("execution_epoch") != state.expected_epoch
+            or source.get("active_migration_id") != plan.migration_id
+        ):
+            return None
+        # Only positive EC2 termination evidence for the planned source can
+        # replace worker proof. Missing rows and provider errors stay uncertain.
+        expires = self._monotonic() + self.fencing_timeout_seconds
+        while True:
+            observed = self.source_instance_state(
+                plan.source_instance_id, region=plan.source_region
+            )
+            if observed == "TERMINATED":
+                return source
+            remaining = expires - self._monotonic()
+            if observed != "SHUTTING-DOWN" or remaining <= 0:
+                return None
+            self._sleep(min(2.0, remaining))
+
     def _checkpoint_lineage(self, plan):
-        if self.checkpoint_store is None:
+        state = self._execution_state
+        checkpoint_id = state.checkpoint_id
+        if not checkpoint_id:
             return {"lineage_valid": False}
-        doc = self.checkpoint_store.get(self._execution_state.checkpoint_id)
+        if self.checkpoint_store is not None:
+            try:
+                doc = self.checkpoint_store.get(checkpoint_id)
+            except KeyError:
+                return {"lineage_valid": False}
+        else:
+            # Storeless local execution still needs evidence from a successful
+            # persist. A configured checkpoint store is always authoritative.
+            receipt = next(
+                (
+                    op.result for op in state.operations
+                    if op.step_name == "persisting" and op.status == "SUCCEEDED"
+                ),
+                None,
+            )
+            doc = {
+                "checkpoint_id": getattr(receipt, "checkpoint_id", None),
+                "lineage_id": getattr(receipt, "lineage_id", None)
+                or getattr(receipt, "job_id", None),
+                "job_id": getattr(receipt, "job_id", None),
+                "integrity_verified": bool(getattr(receipt, "digest", None)),
+                "durability": getattr(receipt, "status", None),
+                "execution_epoch": getattr(receipt, "execution_epoch", None),
+            }
+        epoch = doc.get("execution_epoch")
         return {
             **doc,
-            "lineage_valid": doc.get("lineage_id") == plan.job_id
-            and bool(doc.get("integrity_verified"))
-            and int(doc.get("execution_epoch", -1)) == plan.execution_epoch,
+            "lineage_valid": (
+                doc.get("checkpoint_id") == checkpoint_id
+                and doc.get("lineage_id") == plan.job_id
+                and doc.get("job_id", plan.job_id) == plan.job_id
+                and isinstance(epoch, int)
+                and not isinstance(epoch, bool)
+                and epoch == plan.execution_epoch
+                and doc.get("integrity_verified") is True
+                and doc.get("durability") in {"DURABLE", "VALIDATED"}
+                and not doc.get("deleted")
+                and not doc.get("gc_claimed")
+            ),
         }
 
     def _execute_validating(self):
@@ -1177,6 +1361,10 @@ class MigrationCoordinator:
             or self._state_machine.get(old_state, {}).get("abort") == new_state
             or self._state_machine.get(old_state, {}).get("failed") == new_state
             or self._state_machine.get(old_state, {}).get("superseded") == new_state
+            or (
+                not self._execution_state.plan.is_emergency()
+                and self._state_machine.get(old_state, {}).get("elective") == new_state
+            )
         )
         if not valid and not (
             old_state == MigrationState.PLANNED
@@ -1261,39 +1449,37 @@ class MigrationCoordinator:
             return plan.deadline_seconds - self._elapsed_mono()
         return None
 
+    def _deadline_bound_completed(self) -> set:
+        """Deadline-bound steps already finished (this run or a resumed one)."""
+        state = self._execution_state
+        done = set(getattr(self, "_resume_completed", ()))
+        if state.checkpoint_reused:
+            done.update(("checkpointing", "persisting"))
+        for op in state.operations:
+            if op.step_name in DEADLINE_BOUND_STEPS and op.status == "SUCCEEDED":
+                done.add(op.step_name)
+        phase = state.current_state.value.lower()
+        if phase not in ("planned", "prechecking"):
+            # Past the deadline-bound phases in the linear order, prechecking
+            # is necessarily done; checkpointing/persisting count only once
+            # their operations completed (they may run in a parallel branch).
+            done.add("prechecking")
+        return done
+
     def _check_deadline_budget(self, plan: MigrationPlan):
         if plan.regime != MigrationRegime.EMERGENCY:
             return
         remaining = self._deadline_remaining(plan)
         if remaining is None:
             return
-        durations = {step.name.lower(): step.estimated_seconds for step in plan.steps}
         phase = self._execution_state.current_state.value.lower()
-        order = [
-            "prechecking",
-            "checkpointing",
-            "persisting",
-            "provisioning",
-            "transferring",
-            "restoring",
-            "fencing",
-            "validating",
-            "activating",
-            "finalizing",
-        ]
-        pending = order[order.index(phase) :] if phase in order else order
-        pending = [name for name in pending if name not in getattr(self, "_resume_completed", ())]
-        remaining_work = sum(durations.get(name, 0) or 0 for name in pending)
-        if (
-            plan.regime == MigrationRegime.EMERGENCY
-            and "checkpointing" in pending
-            and "provisioning" in pending
-        ):
-            remaining_work -= min(
-                (durations.get("checkpointing", 0) or 0)
-                + ((durations.get("persisting", 0) or 0) if "persisting" in pending else 0),
-                durations.get("provisioning", 0) or 0,
-            )
+        completed = self._deadline_bound_completed()
+        if "persisting" in completed:
+            # The checkpoint is durable: the job no longer depends on the
+            # source surviving, so the provider deadline no longer gates.
+            return
+        durations = {step.name.lower(): step.estimated_seconds for step in plan.steps}
+        remaining_work = deadline_critical_seconds(durations, completed)
         required = remaining_work + plan.safety_margin_seconds
         if remaining < required:
             self._execution_state.deadline_exceeded = True
@@ -1333,7 +1519,7 @@ class MigrationCoordinator:
             raise MigrationAborted(f"Plan expired before {step}")
         if plan.regime == MigrationRegime.EMERGENCY:
             self._check_deadline_budget(plan)
-        if step in ("FENCE", "ACTIVATE") and self._execution_state is not None:
+        if step in ("CHECKPOINT", "FENCE", "ACTIVATE") and self._execution_state is not None:
             job = self._get_job(plan.job_id)
             if job is not None:
                 current_epoch = job.get("execution_epoch", 0) or 0
@@ -1348,6 +1534,10 @@ class MigrationCoordinator:
                 raise MigrationFailed(
                     "Target is not a contained identity-matched process"
                 )
+        if step == "FENCE" and not self._checkpoint_lineage(plan)["lineage_valid"]:
+            raise MigrationFailed(
+                "Checkpoint lineage or execution epoch unverified before fencing"
+            )
 
     # -- hooks (fail closed) --
     def _verify_candidate_readiness(self, candidate_id: str):
@@ -1584,18 +1774,12 @@ class MigrationCoordinator:
         return True
 
     def _backoff_or_deadline(self, plan: MigrationPlan, delay: float):
-        """Sleep for backoff; backoff consumes the effective deadline (rule 3)."""
-        if (
-            plan.regime == MigrationRegime.EMERGENCY
-            and plan.absolute_deadline is not None
-        ):
-            _now = as_utc(utc_now())
-            deadline = as_utc(plan.absolute_deadline)
-            remaining = (deadline - _now).total_seconds()
-            if delay >= remaining:
-                raise DeadlineExceeded(
-                    f"backoff {delay:.0f}s exceeds remaining deadline {remaining:.0f}s"
-                )
+        """Backoff for checkpoint or persist consumes the source's budget."""
+        remaining = self._deadline_remaining(plan) if plan.is_emergency() else None
+        if remaining is not None and delay >= remaining:
+            raise DeadlineExceeded(
+                f"backoff {delay:.0f}s exceeds remaining deadline {remaining:.0f}s"
+            )
         self._sleep(delay)
 
     def _note_attempt(self, operation_id: str):
@@ -1662,7 +1846,10 @@ class MigrationCoordinator:
                     delay,
                     operation_id,
                 )
-                self._backoff_or_deadline(plan, delay)
+                if step_type in {"CHECKPOINT", "PERSIST"}:
+                    self._backoff_or_deadline(plan, delay)
+                else:
+                    self._sleep(delay)
 
     def supersede_and_replan(self, planner: Any, reason: str, **overrides) -> Any:
         """Replan path (S15/S16): successor plan for the live execution.
@@ -1764,6 +1951,8 @@ class MigrationCoordinator:
                 "expected_epoch",
                 "cleanup_deferred",
                 "rollback_verified",
+                "retry_checkpoint_id",
+                "deadline_remaining_at_durable",
             )
         }
         self.plan_store.save_execution_context(state.plan.plan_id, context)
@@ -1836,14 +2025,7 @@ class MigrationCoordinator:
         except Exception as exc:
             cleanup_ok = False
             logger.error("Abort cleanup failed: %s", exc)
-        source_ok = not self._has_durable_checkpoint(state)
-        try:
-            if self.rollback_source is not None:
-                self.rollback_source(state.plan)
-                source_ok = True
-        except Exception as exc:
-            source_ok = False
-            logger.error("Abort source resume failed: %s", exc)
+        source_ok = self._rollback_prefence_source()
         try:
             self._job_transition_safe(
                 state.plan,
@@ -1977,7 +2159,7 @@ class MigrationCoordinator:
                 self._job_transition_safe(state.plan, "RECOVERY_REQUIRED")
             except MigrationFailed:
                 pass
-        else:
+        elif not self._retain_emergency_checkpoint():
             # A successful dump leaves the source stopped. Checkpoint
             # durability does not change source ownership before fencing:
             # resume that same process and remove the contained target before
@@ -1994,14 +2176,7 @@ class MigrationCoordinator:
             except Exception as exc:
                 cleanup_ok = False
                 logger.error("Pre-fence target cleanup failed: %s", exc)
-            source_ok = not self._has_durable_checkpoint(state)
-            if self.rollback_source is not None:
-                try:
-                    self.rollback_source(state.plan)
-                    source_ok = True
-                except Exception as exc:
-                    source_ok = False
-                    logger.error("Pre-fence source resume failed: %s", exc)
+            source_ok = self._rollback_prefence_source()
             try:
                 self._job_transition_safe(
                     state.plan,
@@ -2026,6 +2201,174 @@ class MigrationCoordinator:
         self._transition_to(MigrationState.FAILED)
         if self.plan_store is not None:
             self._save_execution_context()
+
+    def _rollback_prefence_source(self):
+        state = self._execution_state
+        if (
+            not state.plan.is_emergency()
+            and "checkpointing" not in getattr(self, "_resume_completed", ())
+            and not any(op.step_name == "checkpointing" for op in state.operations)
+        ):
+            return True  # Elective provisioning/readiness never stopped the source.
+        if self.rollback_source is None:
+            return not self._has_durable_checkpoint(state)
+        try:
+            self.rollback_source(state.plan)
+        except Exception as exc:
+            logger.error("Pre-fence source resume failed: %s", exc)
+            return False
+        return True
+
+    def _retry_checkpoint_is_durable(self, plan, checkpoint_id):
+        if not checkpoint_id or self.checkpoint_store is None:
+            return False
+        try:
+            checkpoint = self.checkpoint_store.get(checkpoint_id)
+        except KeyError:
+            return False
+        return (
+            checkpoint.get("job_id") == plan.job_id
+            and checkpoint.get("lineage_id") == plan.job_id
+            and checkpoint.get("execution_epoch") == plan.execution_epoch
+            and checkpoint.get("durability") in {"DURABLE", "VALIDATED"}
+            and checkpoint.get("integrity_verified") is True
+            and bool(checkpoint.get("checksum") and checkpoint.get("artifact_location"))
+            and plan.migration_id in checkpoint.get("locks", [])
+            and not checkpoint.get("deleted")
+            and not checkpoint.get("gc_claimed")
+        )
+
+    @staticmethod
+    def _retry_source_matches(plan, job):
+        return (
+            bool(plan.source_instance_id and plan.source_region)
+            and job.get("instance_id") == plan.source_instance_id
+            and job.get("region") == plan.source_region
+            and job.get("pid") == plan.pid
+            and job.get("process_start", "") == plan.source_process_start
+            and job.get("public_ip", "") == plan.source_host
+            and job.get("execution_epoch") == plan.execution_epoch
+            and job.get("active_migration_id") == plan.migration_id
+        )
+
+    def _claim_checkpoint_retry(self, plan):
+        """Bind the successor to the frozen source and its predecessor's artifact."""
+        state = self._execution_state
+        if self.actuation_guard is not None:
+            self.actuation_guard()
+        if plan.plan_hash != MigrationPlanner.compute_hash(plan) or not plan.is_emergency():
+            raise MigrationFailed("invalid checkpoint retry plan")
+        job = self.registry.get(plan.job_id)
+        marker = {"plan_id": plan.supersedes_plan_id, "checkpoint_id": plan.checkpoint_id}
+        if (
+            job["state"] != "RECOVERY_REQUIRED"
+            or job.get("checkpoint_retry") != marker
+            or not self._retry_source_matches(plan, job)
+            or job.get("cancel_requested")
+            or job.get("recovery_request")
+        ):
+            raise MigrationFailed("checkpoint retry does not own the frozen source")
+        predecessor = self.plan_store.get_plan(plan.supersedes_plan_id)
+        from orchestrator.recovery_controller import decode_plan
+
+        previous = decode_plan(predecessor)
+        context = predecessor.get("execution_context") or {}
+        if (
+            previous.job_id != plan.job_id
+            or previous.migration_id != plan.migration_id
+            or previous.execution_epoch != plan.execution_epoch
+            or previous.absolute_deadline != plan.absolute_deadline
+            or plan.expires_at > previous.expires_at
+            or context.get("retry_checkpoint_id") != plan.checkpoint_id
+            or context.get("fencing_confirmed")
+            or context.get("rollback_verified")
+            or not self._retry_checkpoint_is_durable(plan, plan.checkpoint_id)
+        ):
+            raise MigrationFailed("predecessor checkpoint evidence is incomplete")
+        self._job_transition_safe(
+            plan, "MIGRATING", expected_version=job["version"],
+            expected_epoch=plan.execution_epoch, active_migration_id=plan.migration_id,
+            checkpoint_retry=None,
+        )
+        state.checkpoint_reused = True
+        state.source_snapshot = context.get("source_snapshot")
+        state.deadline_remaining_at_durable = context.get("deadline_remaining_at_durable")
+
+    def _adopt_standby_checkpoint(self, plan):
+        """O3: fall back to the keep-running checkpoint taken on a rebalance.
+
+        Used when a fresh dump cannot fit the deadline or fails. The job loses
+        the progress made since that checkpoint; fencing still kills the source.
+        """
+        from orchestrator.checkpoint_manager import standby_checkpoint
+
+        if self.checkpoint_store is None:
+            return False
+        doc = standby_checkpoint(self.checkpoint_store, plan.job_id, plan.execution_epoch)
+        if doc is None:
+            return False
+        checkpoint_id = doc["checkpoint_id"]
+        self.checkpoint_store.lock(checkpoint_id, plan.migration_id)
+        if not self._retry_checkpoint_is_durable(plan, checkpoint_id):
+            return False
+        state = self._execution_state
+        state.checkpoint_id = checkpoint_id
+        state.checkpoint_reused = True
+        state.deadline_remaining_at_durable = self._deadline_remaining(plan)
+        return True
+
+    def _retain_emergency_checkpoint(self):
+        state = self._execution_state
+        plan = state.plan
+        if (
+            not plan.is_emergency()
+            or self.plan_store is None
+            or "persisting" not in self._deadline_bound_completed()
+        ):
+            return False
+        job = self.registry.get(plan.job_id)
+        if job["state"] != "MIGRATING" or not self._retry_source_matches(plan, job):
+            return True
+
+        # A durable checkpoint is useful even if the previous target cannot
+        # be accounted for. Quarantine that case without starting a successor.
+        retry = False
+        try:
+            if self.actuation_guard is not None:
+                self.actuation_guard()
+            if not job.get("cancel_requested") and self._retry_checkpoint_is_durable(
+                plan, state.checkpoint_id
+            ):
+                if state.target_instance_id:
+                    if state.target_instance_id == plan.source_instance_id or not state.target_region:
+                        raise MigrationFailed("failed target identity is unproven")
+                    retry = self.provisioner.terminate_owned(
+                        state.target_instance_id, state.target_region, plan.job_id
+                    ) is True
+                else:
+                    retry = not any(op.step_name == "provisioning" for op in state.operations)
+        except Exception as exc:
+            logger.warning("Emergency checkpoint retry could not be authorized: %s", exc)
+        marker = (
+            {"plan_id": plan.plan_id, "checkpoint_id": state.checkpoint_id}
+            if retry else None
+        )
+        try:
+            if self.actuation_guard is not None:
+                self.actuation_guard()
+            self._job_transition_safe(
+                plan, "RECOVERY_REQUIRED", expected_version=job["version"],
+                expected_epoch=plan.execution_epoch, checkpoint_retry=marker,
+            )
+        except Exception as exc:
+            logger.warning("Could not quarantine failed emergency migration: %s", exc)
+            return True
+        if retry:
+            state.retry_checkpoint_id = state.checkpoint_id
+            state.replan_requested = "durable-checkpoint"
+        else:
+            state.replan_requested = None
+        return True
 
     def _has_durable_checkpoint(self, state: MigrationExecutionState) -> bool:
         if self.checkpoint_store is None:

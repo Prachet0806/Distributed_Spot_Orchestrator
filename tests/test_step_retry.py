@@ -18,6 +18,7 @@ from orchestrator.migration_coordinator import (
 from orchestrator.migration_planner import MigrationPlanner, MigrationState
 from orchestrator.models_v2 import Criticality
 from orchestrator.policy_engine import Decision, MigrationRegime, PolicyDecision
+from orchestrator.provisioner import EmulatedProvisioner
 from orchestrator.step_retry import (
     CodedError,
     backoff_delay_seconds,
@@ -533,7 +534,8 @@ def test_checkpoint_phase_retries_reuse_operation_id(tmp_path):
     coord = MigrationCoordinator(
         audit_store=AuditStore(),
         registry=reg,
-        provisioner=SimpleNamespace(),
+        # Elective plans provision before the dump (O1).
+        provisioner=EmulatedProvisioner(),
         checkpoint_manager=CheckpointManager(
             storage=SimpleNamespace(
                 upload=lambda *a, **_k: None,

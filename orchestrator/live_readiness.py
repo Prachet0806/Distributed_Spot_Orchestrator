@@ -8,6 +8,7 @@ import json
 import shlex
 import threading
 import logging
+import time
 from datetime import datetime, timezone
 from copy import deepcopy
 
@@ -78,25 +79,7 @@ class LiveReadiness:
             raise ValueError(
                 "canary is not reachable on the configured public SSH path"
             )
-        result = self.transport_for(host).run_command(
-            "sudo -n python3 -I /opt/spot-worker-control/control_entry.py readiness-probe --bucket "
-            + shlex.quote(self.bucket)
-            + " --kms-key "
-            + shlex.quote(self.kms_key),
-            timeout=55,
-        )
-        if result.get("returncode") != 0:
-            raise ValueError("canary control/storage probe failed")
-        report = json.loads(result["stdout"])
-        if report["runtime_artifact_digest"] != definition["runtime_artifact_digest"]:
-            raise ValueError("canary control artifact does not match pool")
-        for field in ("python_version", "kernel_version", "criu_version"):
-            if not definition.get(field) or report.get(field) != definition[field]:
-                raise ValueError(f"canary {field} does not match published runtime")
-        if not set(definition.get("allowed_workload_digests", [])) <= set(
-            report.get("allowed_workload_digests", [])
-        ):
-            raise ValueError("published workload policy is not installed on the canary")
+        report = self._worker_report(self.transport_for(host), definition, timeout=55)
         scores = client.get_spot_placement_scores(
             InstanceTypes=[definition["instance_type"]],
             TargetCapacity=1,
@@ -179,6 +162,78 @@ class LiveReadiness:
                 "sample_count": 1,
             },
         }
+
+    def _worker_report(self, transport, definition, timeout):
+        result = transport.run_command(
+            "sudo -n python3 -I /opt/spot-worker-control/control_entry.py readiness-probe --bucket "
+            + shlex.quote(self.bucket)
+            + " --kms-key "
+            + shlex.quote(self.kms_key),
+            timeout=timeout,
+        )
+        if result.get("returncode") != 0:
+            raise RuntimeError("worker control/storage probe failed")
+        report = json.loads(result["stdout"])
+        if report.get("runtime_artifact_digest") != definition["runtime_artifact_digest"]:
+            raise ValueError("worker control artifact does not match pool")
+        for field in ("python_version", "kernel_version", "criu_version"):
+            if not definition.get(field) or report.get(field) != definition[field]:
+                raise ValueError(f"worker {field} does not match published runtime")
+        if not set(definition.get("allowed_workload_digests", [])) <= set(
+            report.get("allowed_workload_digests", [])
+        ):
+            raise ValueError("published workload policy is not installed on the worker")
+        return report
+
+    def wait_for_worker(self, state, check_continue, timeout=120):
+        """Check boot identity and restore prerequisites on the allocated host."""
+        definition = self.pools.get_pool(state.plan.target_pool_id)["definition"]
+        if (
+            not state.target_instance_id
+            or not state.target_host
+            or state.target_region != definition["region"]
+            or definition.get("lifecycle", "ACTIVE") != "ACTIVE"
+        ):
+            raise ValueError("allocated worker does not match an active target pool")
+        transport = self.transport_for(state.target_host)
+        deadline = time.monotonic() + timeout
+        last_error = None
+        while (remaining := deadline - time.monotonic()) > 0:
+            check_continue()
+            try:
+                response = transport.run_command(
+                    "sudo -n cat /var/lib/spot-worker/identity.json",
+                    timeout=min(10, remaining),
+                )
+                if response.get("returncode") != 0:
+                    raise RuntimeError("worker bootstrap identity is not available")
+                identity = json.loads(response["stdout"])
+                if (
+                    identity.get("provider") != "aws"
+                    or identity.get("instance_id") != state.target_instance_id
+                    or identity.get("admission_epoch") != state.plan.execution_epoch
+                ):
+                    raise ValueError("worker bootstrap identity differs from the allocation")
+            except (RuntimeError, OSError) as exc:
+                last_error = exc
+            else:
+                check_continue()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    report = self._worker_report(transport, definition, min(55, remaining))
+                except (RuntimeError, OSError) as exc:
+                    last_error = exc
+                else:
+                    if report.get("criu_ready") is not True or report.get("storage_verified") is not True:
+                        raise ValueError("worker has not verified CRIU and encrypted checkpoint storage")
+                    if time.monotonic() <= deadline:
+                        return
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(2, remaining))
+        raise RuntimeError("target worker did not become ready in time") from last_error
 
     def require_ready(self, pool_id):
         from orchestrator.readiness_evidence import readiness_arguments

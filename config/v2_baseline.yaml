@@ -7,6 +7,24 @@ policy:
   min_favorable_observations: 3
   max_completion_overhead: 0.20
 
+# ADR-025: arbitrage needs a measured, fresh, confident remaining-work
+# estimate; economics then use its conservative horizon.
+remaining_work:
+  min_observations: 3
+  min_window_seconds: 120
+  min_confidence: 0.5
+  max_age_seconds: 300
+
+# ADR-026: migration cost model inputs. Defaults are assumptions to
+# calibrate against measured migrations; pools override bandwidth with
+# transfer_bytes_per_second and speed with relative_speed.
+cost_model:
+  assumed_transfer_bytes_per_second: 62500000  # 500 Mbit/s per leg
+  interruption_loss_seconds: 1800               # work + recovery lost per interruption
+  migration_failure_rate: 0.05                  # until min_failure_rate_samples outcomes exist
+  min_failure_rate_samples: 20
+  price_stability_window_seconds: 86400         # null = price gap assumed to last forever
+
 short_job:
   short_runtime_seconds: 900
   medium_runtime_seconds: 3600

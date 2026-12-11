@@ -43,7 +43,7 @@ def _collect_dump(transport, job_id, checkpoint_id, images_dir, started):
                     digest.update(data)
                     size += len(data)
     logger.info(
-        "Checkpoint %s collected %d bytes: worker command %.3fs, SFTP %.3fs, "
+        "Checkpoint %s collected %d bytes: worker command %.3fs, fetch %.3fs, "
         "local checksum %.3fs",
         checkpoint_id,
         size,
@@ -70,12 +70,14 @@ def make_dump_handler(
     workspace_root: str = "/opt/job_workspace",
 ):
     def _dump(
-        *, job_id: str, pid: int, host=None, timeout: float = 280.0, operation_id=None
+        *, job_id: str, pid: int, host=None, timeout: float = 280.0, operation_id=None,
+        leave_running=False,
     ):
         checkpoint_id = "chk-" + (operation_id or uuid.uuid4().hex)
         images_dir = f"{workspace_root}/checkpoints/{checkpoint_id}"
+        mode = "snapshot" if leave_running else "dump"
         cmd = (
-            f"sudo -n bash {shlex.quote(wrapper_path)} dump "
+            f"sudo -n bash {shlex.quote(wrapper_path)} {mode} "
             f"{int(pid)} {shlex.quote(images_dir)}"
         )
         started = time.monotonic()
@@ -236,7 +238,8 @@ def make_dump_handler_for(
     """Dump handler resolving the worker transport per call host."""
 
     def _dump(
-        *, job_id: str, pid: int, host=None, timeout: float = 280.0, operation_id=None
+        *, job_id: str, pid: int, host=None, timeout: float = 280.0, operation_id=None,
+        leave_running=False,
     ):
         transport = _transport_for_host(transport_factory, host)
         return make_dump_handler(transport, wrapper_path, workspace_root)(
@@ -245,6 +248,7 @@ def make_dump_handler_for(
             host=host,
             timeout=timeout,
             operation_id=operation_id,
+            leave_running=leave_running,
         )
 
     return _dump
