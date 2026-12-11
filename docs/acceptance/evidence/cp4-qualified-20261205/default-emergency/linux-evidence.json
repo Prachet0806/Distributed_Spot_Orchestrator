@@ -1,0 +1,173 @@
+{
+  "kernel": "5.15.0-203-generic",
+  "criu": "Version: 4.2",
+  "criu_sha256": "4fa118db7dc6b794786cac9a96c644fd460cf6ceadb2761097c51260840db6bb",
+  "python": "Python 3.10.12",
+  "libc": "ldd (Ubuntu GLIBC 2.35-0ubuntu3.18) 2.35",
+  "evidence_level": "real-criu-native",
+  "aws": "NOT_RUN",
+  "worker_isolation": "PID and mount namespaces",
+  "checks": [
+    {
+      "source_control_integrity": true
+    },
+    {
+      "target_control_integrity": true
+    },
+    {
+      "host": "source",
+      "uid": 62000,
+      "quota_verified": true,
+      "control_and_tmpfs_denied": true,
+      "network_denied": true
+    },
+    {
+      "host": "target",
+      "uid": 62000,
+      "quota_verified": true,
+      "control_and_tmpfs_denied": true,
+      "network_denied": true
+    },
+    {
+      "target_stopped_before_activation": true
+    },
+    {
+      "host": "target",
+      "uid": 62000,
+      "quota_verified": true,
+      "control_and_tmpfs_denied": true,
+      "network_denied": true
+    },
+    {
+      "target_stopped_before_activation": true
+    }
+  ],
+  "control_digest": "sha256:4a32e362ca33eeb31196a0a25364ff4592c76bd8b93b5fec6474c2d49217c9e9",
+  "workload_sha256": "00bb3ac2c94c6022bf3df416e55ce8aba396d256a39b7935a91e3355ab06d152",
+  "hardened": true,
+  "interruption": {
+    "source": "eventbridge",
+    "provider_event_id": "528990c6-9512-4e31-acff-641a8c6e3acd",
+    "event_id": "spot-interruption:fixture:i-00000000000000001:epoch-0",
+    "imds_polling": false,
+    "registry_notice": {
+      "kind": "interruption",
+      "detected_at": "2026-12-05T16:53:12Z",
+      "instance_id": "i-00000000000000001",
+      "source": "eventbridge",
+      "action": "terminate",
+      "execution_epoch": 0
+    },
+    "absolute_deadline": "2026-12-05T16:54:52+00:00",
+    "regime": "EMERGENCY",
+    "safety_margin_seconds": 30.0,
+    "available_at_planning_seconds": 98.842997,
+    "uses_default_safety_margin": true,
+    "timing_sample_count": 3,
+    "phase_estimates_seconds": {
+      "prechecking": 1,
+      "checkpointing": 2,
+      "persisting": 3,
+      "provisioning": 1,
+      "transferring": 2,
+      "restoring": 1,
+      "fencing": 1,
+      "validating": 1,
+      "activating": 14,
+      "finalizing": 1
+    },
+    "plan_id": "plan-0ddf9662a4334f8e"
+  },
+  "phase_seconds": {
+    "prechecking": 0.16970197900002404,
+    "checkpointing": 3.6381778459999623,
+    "persisting": 0.04988366899999619,
+    "provisioning": 0.1290961590000279,
+    "transferring": 1.1508974889999308,
+    "restoring": 0.3287134540000807,
+    "fencing": 0.2858819199999516,
+    "validating": 0.39586541899996064,
+    "activating": 12.422168101000011,
+    "finalizing": 0.3565654160000804
+  },
+  "outcome": "SUCCESS",
+  "duration_seconds": 19.373510368999973,
+  "source_dead": true,
+  "target_progress_before": 0.31866666666666665,
+  "target_progress_after": 0.3273333333333333,
+  "checkpoint_bytes": 1442101,
+  "audit_events": [
+    "FENCE_STARTED",
+    "FENCE_CONFIRMED",
+    "MIGRATION_COMPLETED"
+  ],
+  "source_fence_receipt": {
+    "process_dead": true
+  },
+  "completion_seconds": 49.638704945000086,
+  "final_output_equivalent": true,
+  "final_result": {
+    "accumulator": 27338184,
+    "interrupted": false,
+    "tick": 1500
+  },
+  "completion": {
+    "error": null,
+    "execution_epoch": 1,
+    "instance_id": "target",
+    "job_id": "fixture",
+    "observed_at": "2026-12-05T16:54:01.211596+00:00",
+    "pid": 10147,
+    "process_start": "69602",
+    "result": {
+      "script": "completed"
+    },
+    "schema": "completion/v1",
+    "state": "COMPLETED"
+  },
+  "lifecycle_terminal": "COMPLETED",
+  "cli_journeys": [
+    {
+      "arguments": [
+        "run",
+        "--name",
+        "fixture",
+        "--job-id",
+        "fixture",
+        "--script",
+        "/tmp/spot-linux-lab-r4ro3h_y/workload.py"
+      ],
+      "returncode": 0,
+      "output": "admitted fixture (ADMITTED; awaiting worker provisioning)\nstatus: python scripts/spotctl.py status --name fixture\nINFO:botocore.credentials:Found credentials in environment variables.\nINFO:botocore.configprovider:Found endpoint for dynamodb via: environment_global.\n"
+    },
+    {
+      "arguments": [
+        "status",
+        "--name",
+        "fixture"
+      ],
+      "returncode": 0,
+      "output": "job:     fixture\nstate:   PENDING\nregion:  us-east-1\nepoch:   0\nactive:  None\nprogress:None\ncontract: cpu=1 mem_mb=1024 gpu=False\nINFO:botocore.credentials:Found credentials in environment variables.\nINFO:botocore.configprovider:Found endpoint for dynamodb via: environment_global.\n"
+    },
+    {
+      "arguments": [
+        "recover",
+        "--name",
+        "fixture",
+        "--action",
+        "fail"
+      ],
+      "returncode": 1,
+      "output": "INFO:botocore.credentials:Found credentials in environment variables.\nINFO:botocore.configprovider:Found endpoint for dynamodb via: environment_global.\nrecovery requires a quarantined job\n"
+    },
+    {
+      "arguments": [
+        "status",
+        "--name",
+        "fixture"
+      ],
+      "returncode": 0,
+      "output": "job:     fixture\nstate:   COMPLETED\nregion:  target\nepoch:   1\nactive:  None\nprogress:None\ncontract: cpu=1 mem_mb=1024 gpu=False\nINFO:botocore.credentials:Found credentials in environment variables.\nINFO:botocore.configprovider:Found endpoint for dynamodb via: environment_global.\n"
+    }
+  ]
+}

@@ -1463,8 +1463,8 @@ def _run_job_iteration(context, job, prices, now, price_sample):
     # ADR-026: measured failure rate once enough outcomes exist, else config.
     failure_rate = history.observed_failure_rate(evaluator.failure_rate_min_samples)
     source_speed = _relative_speed(source_def)
-    # ADR-027: measured migration cost from fleet history, when there is enough.
-    cutover_p95 = history.cutover_p95(workload_estimate.checkpoint_size_estimate_bytes)
+    # ADR-027: migration cost predicted from fleet history, when there is enough.
+    predicted_cutover = history.cutover_estimate(workload_estimate.checkpoint_size_estimate_bytes)
     restore_slowdown = history.restore_slowdown_p95()
     for r in emergency_pools:
         target_region = candidate_pools[r].region
@@ -1488,7 +1488,7 @@ def _run_job_iteration(context, job, prices, now, price_sample):
             transfer_bytes_per_second=definitions[r].get("transfer_bytes_per_second"),
             speed_ratio=restore_slowdown * source_speed / _relative_speed(definitions[r]),
             migration_failure_rate=failure_rate,
-            cutover_seconds=cutover_p95,
+            cutover_seconds=predicted_cutover,
             provision_duration_seconds=definitions[r].get(
                 "provision_seconds", 120.0
             ),
@@ -1513,8 +1513,8 @@ def _run_job_iteration(context, job, prices, now, price_sample):
             "checkpoint_size_bytes": workload_estimate.checkpoint_size_estimate_bytes,
             "target_risk_source": target_price.get("risk_source"),
             "target_risk_observed_at": target_price.get("risk_observed_at"),
-            "cutover_seconds": cutover_p95,
-            "cutover_basis": "history_p95" if cutover_p95 is not None else "pool_defaults",
+            "cutover_seconds": predicted_cutover,
+            "cutover_basis": "history" if predicted_cutover is not None else "pool_defaults",
             "restore_slowdown_factor": restore_slowdown,
         }
         ca.target_pool_id = r

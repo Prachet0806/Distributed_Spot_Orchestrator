@@ -84,6 +84,9 @@ EC2, S3 and worker-image behavior require the live acceptance gate in the
 | C-CKPT | durability monotonicity, locks, GC | `tests/test_transition_stores.py` |
 | C-VALID | L1–L4, verdicts, epoch/lineage, tolerances | `tests/test_correctness.py` |
 | C-ECON | hysteresis, short-job, overhead ceiling, net-benefit | `tests/test_policy_v2.py` |
+| C-OPT | O3 standby checkpoint, O6 per-pool pricing, O7 deadline order, O8 prestage | `tests/test_optimizations.py` |
+| C-RWORK | ADR-025 remaining-work gate: unknown/unmeasured/low-confidence/stale estimates defer; lower-bound horizon; clock-skew allowance; repeated-report aging; estimator rate evidence | `tests/test_remaining_work_gate.py` |
+| C-PAYBACK | ADR-027 payback: cutover P95 per size band; restore-rate ratio and slowdown factor; measured cutover drives the overhead ceiling; CP4 pairs judged on cost predicted from earlier pairs | `tests/test_payback_gate.py` |
 | C-PLACE | v3 weights, normalization, tie-break, expiry | `tests/test_placement_v3.py` |
 | C-RECON | taxonomy, lifecycle, gate, remediation paths | `tests/test_correctness.py` |
 | C-WORKER | progress durability, resume-exact, handler mapping | `tests/test_worker.py` |

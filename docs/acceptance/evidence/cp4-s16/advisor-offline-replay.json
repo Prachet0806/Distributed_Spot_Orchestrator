@@ -1,0 +1,178 @@
+{
+  "source": {
+    "url": "https://spot-bid-advisor.s3.amazonaws.com/spot-advisor-data.json",
+    "last_modified": "Fri, 20 Mar 2026 23:38:55 GMT",
+    "sha256": "f2bd345cbf48629e9ba32d127dd989aada8db3c099c21f54e941611d034e32be",
+    "retrieved_at": "2026-12-07T12:24:43.826254+00:00"
+  },
+  "status": "historical categorical prior and sensitivity only",
+  "timestamp_basis": "HTTP Last-Modified of the archived response, not an outcome timestamp",
+  "spatial_basis": "Advisor Linux data is regional; this replay has no AZ-level observations",
+  "model": "Constant hazard over 720 hours; use the larger of displayed edge and JSON max",
+  "open_band": "Use the metadata bound of 100% for >20%; unused by the configured pools",
+  "pool_scope": "The checked-in runtime config. No live acceptance pool inventory validated.",
+  "break_even_near_threshold": {
+    "conservative_band_rule": {
+      "crossing": 0.8929880298674107,
+      "bracket": [
+        0.8929880261421204,
+        0.892988033592701
+      ]
+    },
+    "displayed_edges_only": {
+      "crossing": 0.9999999962747097,
+      "bracket": [
+        0.9999999925494194,
+        1.0
+      ]
+    },
+    "required_savings_fraction": 0.12
+  },
+  "hysteresis": {
+    "minimum_favorable_observations": 3,
+    "cooldown_seconds": 900.0,
+    "marginal_case_at_1x": [
+      {
+        "observations_seen": 1,
+        "factor": 1,
+        "savings_ratio": 0.12001755667407103,
+        "decision": "DEFER",
+        "reason": "awaiting_favorable_observations"
+      },
+      {
+        "observations_seen": 2,
+        "factor": 1,
+        "savings_ratio": 0.12001755667407103,
+        "decision": "DEFER",
+        "reason": "awaiting_favorable_observations"
+      },
+      {
+        "observations_seen": 3,
+        "factor": 1,
+        "savings_ratio": 0.12001755667407103,
+        "decision": "MIGRATE",
+        "reason": "economic_benefit"
+      }
+    ]
+  },
+  "production_freshness_changes": false,
+  "expired_after_301_seconds": true,
+  "observations": {
+    "pool-us-east-1-t3.micro": {
+      "index": 3,
+      "label": "15-20%",
+      "displayed_edge_or_scenario": 0.2,
+      "advisor_max_metadata": 22,
+      "assumed_monthly": 0.22
+    },
+    "pool-us-west-2-t3.micro": {
+      "index": 1,
+      "label": "5-10%",
+      "displayed_edge_or_scenario": 0.1,
+      "advisor_max_metadata": 11,
+      "assumed_monthly": 0.11
+    },
+    "pool-eu-west-1-t3.micro": {
+      "index": 3,
+      "label": "15-20%",
+      "displayed_edge_or_scenario": 0.2,
+      "advisor_max_metadata": 22,
+      "assumed_monthly": 0.22
+    },
+    "pool-ap-south-1-t3.micro": {
+      "index": 1,
+      "label": "5-10%",
+      "displayed_edge_or_scenario": 0.1,
+      "advisor_max_metadata": 11,
+      "assumed_monthly": 0.11
+    }
+  },
+  "policy_sensitivity": {
+    "substantial_savings": {
+      "synthetic_target_price": 0.01,
+      "outcomes": [
+        {
+          "factor": 0.5,
+          "savings_ratio": 0.48166137948451837,
+          "decision": "MIGRATE",
+          "reason": "economic_benefit"
+        },
+        {
+          "factor": 1,
+          "savings_ratio": 0.48171031673547626,
+          "decision": "MIGRATE",
+          "reason": "economic_benefit"
+        },
+        {
+          "factor": 2,
+          "savings_ratio": 0.4818081042071538,
+          "decision": "MIGRATE",
+          "reason": "economic_benefit"
+        }
+      ],
+      "stable": true
+    },
+    "near_policy_threshold": {
+      "synthetic_target_price": 0.017235180129689564,
+      "outcomes": [
+        {
+          "factor": 0.5,
+          "savings_ratio": 0.11993550612308429,
+          "decision": "STAY",
+          "reason": "insufficient_savings_or_overhead"
+        },
+        {
+          "factor": 1,
+          "savings_ratio": 0.12001755667407103,
+          "decision": "MIGRATE",
+          "reason": "economic_benefit"
+        },
+        {
+          "factor": 2,
+          "savings_ratio": 0.12018151133623807,
+          "decision": "MIGRATE",
+          "reason": "economic_benefit"
+        }
+      ],
+      "stable": false
+    },
+    "higher_target_price": {
+      "synthetic_target_price": 0.024,
+      "outcomes": [
+        {
+          "factor": 0.5,
+          "savings_ratio": -0.218274508259214,
+          "decision": "STAY",
+          "reason": "insufficient_savings_or_overhead"
+        },
+        {
+          "factor": 1,
+          "savings_ratio": -0.21816149710932126,
+          "decision": "STAY",
+          "reason": "insufficient_savings_or_overhead"
+        },
+        {
+          "factor": 2,
+          "savings_ratio": -0.21793567679668505,
+          "decision": "STAY",
+          "reason": "insufficient_savings_or_overhead"
+        }
+      ],
+      "stable": true
+    }
+  },
+  "policy_scenario_inputs": {
+    "synthetic_source_price": 0.02,
+    "remaining_runtime_seconds": 14400,
+    "compatible_and_ready_fixture": true,
+    "checkpoint_size_bytes": 67108864,
+    "checkpoint_duration_seconds": 4,
+    "transfer_duration_seconds": 4,
+    "persist_duration_seconds": 7,
+    "activation_duration_seconds": 14,
+    "upload_transfer_cost_per_gb": 0.02,
+    "download_transfer_cost_per_gb": 0,
+    "storage_cost_per_gb_month": 0.023,
+    "storage_duration_seconds": 108000
+  }
+}

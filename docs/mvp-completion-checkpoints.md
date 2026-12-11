@@ -117,8 +117,8 @@ seconds** remaining at the default **30-second** safety margin. The
 coordinator returned in **0.795 seconds**, before checkpointing or fencing.
 The source process identity still matched and the job remained `RUNNING`.
 There is no completed migration timing for this run. See the local
-[rejection receipt](../lab-results/cp4-20261205/default-emergency/linux-evidence.json)
-and [coordinator log](../lab-results/cp4-20261205/default-emergency/lab.log).
+[rejection receipt](acceptance/evidence/cp4-20261205/default-emergency/linux-evidence.json)
+and [coordinator log](acceptance/evidence/cp4-20261205/default-emergency/lab.log).
 
 The prior combined drill completed in **22.9 seconds** with prestarted lab
 workers and a **five-second lab margin**, verified source death, and matched
@@ -132,7 +132,7 @@ baseline and migrated run, with Floci backing the CLI state stores. All
 three pairs produced matching output. The nearest-rank P95 was **24.5%**,
 above the **20%** limit. Median overhead was **20.9%**. This sample covers
 one workload and checkpoint size. The representative performance matrix
-remains open. See the [paired measurements](../lab-results/cp4-20261205/paired/benchmark.json).
+remains open. See the [paired measurements](acceptance/evidence/cp4-20261205/paired/benchmark.json).
 
 | Pair | Baseline completion | Migrated completion | Overhead |
 |---|---:|---:|---:|
@@ -143,16 +143,16 @@ remains open. See the [paired measurements](../lab-results/cp4-20261205/paired/b
 The 30-round scheduler probe passed at **27.6 ms P95** and **47.4 ms max**
 for 60 dispatch samples. It exercised the production dispatcher with two
 overlapping notices and simulated blocked provider work. See the
-[scheduler evidence](../lab-results/cp4-20261205/dispatch.json).
+[scheduler evidence](acceptance/evidence/cp4-20261205/dispatch.json).
 
 The follow-up dispatcher probe ran ten live fixture subprocesses in each
 of three rounds. All 30 processes completed. Two overlapping synthetic
 notices per round yielded six dispatch samples at **94.5 ms P95 and max**,
 within the 5-second P95 and 10-second max limits. Dispatch under ten
 controller-managed jobs with real migration effects remains open. See the
-[fixture-process probe](../lab-results/cp4-20261205/dispatch-processes.json).
+[fixture-process probe](acceptance/evidence/cp4-20261205/dispatch-processes.json).
 
-Two [risk regressions](../lab-results/cp4-20261205/risk-tests.log) passed on
+Two [risk regressions](acceptance/evidence/cp4-20261205/risk-tests.log) passed on
 the guest. They cover pool-specific evidence expiry and emergency handling
 when the risk feed is unavailable.
 
@@ -176,8 +176,8 @@ minimum. The coordinator completed migration in **19.37 seconds**.
 The target completed the workload at epoch 1 in **49.64 seconds** from
 workload start and produced the same result as the uninterrupted run. The
 fence receipt confirmed the source process was dead. See the
-[emergency evidence](../lab-results/cp4-qualified-20261205/default-emergency/linux-evidence.json)
-and [coordinator log](../lab-results/cp4-qualified-20261205/default-emergency/lab.log).
+[emergency evidence](acceptance/evidence/cp4-qualified-20261205/default-emergency/linux-evidence.json)
+and [coordinator log](acceptance/evidence/cp4-qualified-20261205/default-emergency/lab.log).
 
 Those three samples are below the current emergency timing evidence minimum.
 The lab override requires five distinct successful native Linux runs
@@ -202,7 +202,7 @@ The final three-pair rerun used the same 1,500-tick hardened fixture and
 Floci-backed CLI as the earlier benchmark. All outputs matched. The
 three-pair nearest-rank P95 overhead fell from **24.5% to 15.9%** in this
 exploratory sample, below the **20%** cutoff. See the
-[rerun measurements](../lab-results/cp4-qualified-20261205/paired/benchmark.json).
+[rerun measurements](acceptance/evidence/cp4-qualified-20261205/paired/benchmark.json).
 
 | Pair | Baseline completion | Migrated completion | Overhead |
 |---|---:|---:|---:|
@@ -213,14 +213,14 @@ exploratory sample, below the **20%** cutoff. See the
 An earlier batch stopped on the third restore when the target PID was in
 use. The final batch reran all pairs with distinct source and target
 allocation ranges in the disposable lab namespaces. The
-[failed restore log](../lab-results/cp4-retest-20261205/paired/pair-3-migration/lab.log)
+[failed restore log](acceptance/evidence/cp4-retest-20261205/paired/pair-3-migration/lab.log)
 is retained.
 
-The [30-round scheduler probe](../lab-results/cp4-qualified-20261205/dispatch.json)
+The [30-round scheduler probe](acceptance/evidence/cp4-qualified-20261205/dispatch.json)
 passed at **30.9 ms P95** and **40.4 ms max**. The
-[ten-fixture-process probe](../lab-results/cp4-qualified-20261205/dispatch-processes.json)
+[ten-fixture-process probe](acceptance/evidence/cp4-qualified-20261205/dispatch-processes.json)
 passed at **37.7 ms P95 and max** across six dispatch samples. Both
-[risk regressions](../lab-results/cp4-qualified-20261205/risk-tests.log)
+[risk regressions](acceptance/evidence/cp4-qualified-20261205/risk-tests.log)
 passed on the guest.
 
 **CP4 remains open and the release estimate stays at 80%.** The rerun covers
@@ -240,7 +240,7 @@ longer included in remaining work.
 | **CP1 — Bound total worker storage** | +4 → **72%** | Enforced aggregate bytes and inode limits for workload-writable storage; control/journal/receipt reserve remains usable; many-small-file, large-file, inode-full and checkpoint-space exhaustion tests pass; failure is visible and cleanup releases space; restored workloads retain limits | Current code; Linux environment capable of testing chosen filesystem quota mechanism | **2–4 days** |
 | **CP2 — Finish recovery journeys** | +4 → **76%** | Real-runtime failure/response-loss matrix covers remaining locally testable fence, activation, persistence, completion and cleanup boundaries; CLI resume-source/finalize-target/fail journeys succeed with verified receipts and reject unsafe/stale requests; no blind duplicate effects or datastore hand edits; expired/uncertain cases reconcile safely | CP1; real Linux workers and local durable service emulators | **3–5 days** |
 | **CP3 — Qualify the supported runtime** | +4 → **80%** | Select a narrow supported workload matrix; pin native kernel, Python, CRIU, control and workload hashes; at least ten successful migrations per declared workload/runtime pair with matching final results and ownership; assembled CLI/controller/worker workflow passes with actual UID, filesystem and network restrictions | CP1–CP2; native Linux host/VM with root, CRIU and SSH; image testing here remains offline | **2–4 days** |
-| **CP4 — Prove load and endurance** | +3 → **83%** | Representative CPU/memory/checkpoint-size matrix meets P95 ≤20% completion overhead with sample counts disclosed; ten actual local jobs and two overlapping interruptions meet P95 dispatch ≤5s/max ≤10s; at least 24h local soak stays within byte/inode/log/retention budgets; calibrated risk-input assumptions and unavailable-feed behavior documented | CP3; representative workloads and risk input provenance | **2–4 days**, plus **24h soak** |
+| **CP4 — Prove load and endurance** | +3 → **83%** | Representative CPU/memory/checkpoint-size matrix shows ≥95% of policy-approved migrations pay back (added time ≤20% of the work left at the decision point, cost predicted from earlier pairs; ADR-027) over ≥20 approved pairs, with must-defer pairs and sample counts disclosed; ten actual local jobs and two overlapping interruptions meet P95 dispatch ≤5s/max ≤10s; at least 24h local soak stays within byte/inode/log/retention budgets; calibrated risk-input assumptions and unavailable-feed behavior documented | CP3; representative workloads and risk input provenance | **2–4 days**, plus **24h soak** |
 | **CP5 — Freeze the release candidate** | +2 → **85%** | All prior checks pass at the recorded source/runtime hashes; partial scenarios such as S16 are resolved or explicitly scoped out; dependency locks/manifests are archived; another operator exercises runbooks; rollback/recovery instructions work; account/regions/instance ceilings/spend envelope/expiry/teardown owner and AWS matrix are recorded | CP1–CP4; independent operator and test-account details | **1–2 days** |
 | **CP6 — FINAL: live AWS acceptance** | +15 → **100%** | Execute the full M5 matrix at the frozen candidate: IAM/KMS/SSH denials, same/cross-region migration, real boot/lease behavior, interruption and response-loss drills, output equivalence, provider cleanup, measured all-in economics, ≥24h soak and teardown inventory/billing evidence; no unresolved P1/P2 | CP5 fully accepted; dedicated AWS test account | **3–5 days**, plus **24h soak and billing visibility** |
 
@@ -272,8 +272,8 @@ The benchmark used loopback Moto for control-plane records and a local
 filesystem for checkpoint objects. An isolated 64 MiB gzip probe measured
 3.54 s at level 9 and 3.21 s at level 3 on median across five runs. This did
 not justify changing archive encoding before measuring the full path.
-[Matrix evidence](../lab-results/cp4-s16/matrix.log)
-[Codec probe](../lab-results/cp4-s16/codec-probe.json)
+[Matrix evidence](acceptance/evidence/cp4-s16/matrix.log)
+[Codec probe](acceptance/evidence/cp4-s16/codec-probe.json)
 
 The checkpoint download now validates members during a single extraction pass.
 It verifies the compressed SHA-256 and size before extraction, and publishes
@@ -297,6 +297,19 @@ and long reruns, native ten-job dispatch and 24-hour soak are queued in that
 order after the six-profile matrix. They use the same local-only guest and
 produce separate acceptance reports.
 
+**64 MiB short rerun, stopped at 18 of 20 pairs (analysed 2026-12-10).** All 18
+migrations succeeded with matching output, but the profile fails: median
+overhead 42%, nearest-rank P95 80%. Added time tracks the window during which
+the workload is frozen (checkpointing through validating) with correlation
+0.98. That window has a median of 14.6 s: persisting 6.0 s, transferring 3.8 s,
+checkpointing 2.5 s, and 2.4 s for everything else. A further 1.3–5.5 s per pair
+falls outside it. Pairs 3, 5 and 6 each spent about 20 s in checkpointing,
+which sets the P95. The CRIU dump logs for those pairs were never collected
+from the guest. The ~12 s activating phase starts with SIGCONT, so the workload
+is already running and that wait adds little to completion overhead. On a
+45 s baseline the 20% gate allows about 9 s of added time.
+[Partial 20-pair report](acceptance/evidence/cp4-s16/extended-v2/resident64-short/benchmark.json)
+
 The host AWS CLI received access denied from the unsigned public SpotLake
 listing. The offline replay archives the regional Linux Advisor JSON, the
 source URL, SHA-256, retrieval time (7 December 2026, 12:24 UTC), and original
@@ -313,7 +326,7 @@ margin at 0.893× by bisection. Arbitrage requires three consecutive favorable
 observations and honors the existing cooldown. These are documented historical
 priors and synthetic sensitivity cases. Calibration against interruption
 outcomes and verification of the deployed pool inventory belong to CP6.
-[Offline replay and provenance](../lab-results/cp4-s16/advisor-offline-replay.json)
+[Offline replay and provenance](acceptance/evidence/cp4-s16/advisor-offline-replay.json)
 
 ## Remaining effort and release rule
 

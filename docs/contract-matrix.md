@@ -66,7 +66,7 @@ At-least-once delivery. Events carry `event_id`, type, source, `observed_at`, `e
 Every command has an `operation_id`. Retries reuse it. `UNKNOWN` outcomes must be resolved against actual infrastructure state before blind retry. AWS client tokens use `operation_id` where supported.
 
 ### C06 — Migration Transaction
-Migration is a durable state machine: `PLANNED → PRECHECKING → CHECKPOINTING → PERSISTING → PROVISIONING → TRANSFERRING → RESTORING → FENCING → VALIDATING → ACTIVATING → FINALIZING`.
+Migration is a durable state machine: `PLANNED → PRECHECKING → CHECKPOINTING → PERSISTING → PROVISIONING → TRANSFERRING → RESTORING → FENCING → VALIDATING → ACTIVATING → FINALIZING`. Emergency plans run checkpoint and persist in parallel with provisioning; elective plans provision before the checkpoint (see the protocol specification).
 
 ### C07 — Fencing
 Fencing is pre-authorized in the Migration Plan. Confirmed fencing requires both control-plane epoch invalidation and actual source-process termination. Signal sent is not termination confirmed.

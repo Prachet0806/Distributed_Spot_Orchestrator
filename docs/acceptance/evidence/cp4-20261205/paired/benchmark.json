@@ -1,0 +1,27 @@
+{
+  "aws": "NOT_RUN",
+  "profile": "CPU-light deterministic fixture, 20ms sleep/tick, 10 accumulator operations/tick",
+  "pairs": [
+    {
+      "baseline_seconds": 45.629594323999996,
+      "migration_seconds": 53.577014324000004,
+      "overhead": 0.1741724886609362
+    },
+    {
+      "baseline_seconds": 42.35286667099996,
+      "migration_seconds": 52.73012511799999,
+      "overhead": 0.24501903324776816
+    },
+    {
+      "baseline_seconds": 43.688640712999984,
+      "migration_seconds": 52.804648275000034,
+      "overhead": 0.20865853030047446
+    }
+  ],
+  "passed": false,
+  "hardened_cli": true,
+  "ticks": 1500,
+  "median_overhead": 0.20865853030047446,
+  "p95_overhead": 0.24501903324776816,
+  "sample_count": 3
+}

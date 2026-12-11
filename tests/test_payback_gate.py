@@ -33,18 +33,26 @@ def _record(history, seconds, size=10 * MIB, epoch=1, regime="ARBITRAGE",
     return record
 
 
-def test_cutover_p95_uses_same_size_band_and_needs_samples():
+def test_cutover_estimate_uses_same_size_band_and_needs_samples():
     history = MigrationHistory()
     for seconds in (10, 11, 12, 13):
         _record(history, seconds)
-    assert history.cutover_p95(10 * MIB) is None  # 4 < min_samples
+    assert history.cutover_estimate(10 * MIB) is None  # 4 < min_samples
     _record(history, 40)
     _record(history, 999, size=500 * MIB)  # other band
     _record(history, 999, regime="EMERGENCY")
     _record(history, 999, outcome=MigrationOutcome.FAILED)
-    # Provisioning overlaps progress, so it is excluded.
-    assert history.cutover_p95(12 * MIB) == pytest.approx(34.6)
-    assert history.cutover_p95(500 * MIB) is None
+    # Provisioning overlaps progress, so it is excluded. Five samples: the
+    # outlier (40) does not decide; median 12 x 1.5.
+    assert history.cutover_estimate(12 * MIB) == pytest.approx(18.0)
+    assert history.cutover_estimate(500 * MIB) is None
+
+
+def test_cutover_estimate_switches_to_p95_at_twenty_samples():
+    history = MigrationHistory()
+    for seconds in range(1, 21):
+        _record(history, float(seconds))
+    assert history.cutover_estimate(10 * MIB) == pytest.approx(19.05)
 
 
 def test_restore_rate_is_attached_once_and_becomes_a_slowdown_factor():
@@ -123,4 +131,11 @@ def test_benchmark_judges_pairs_only_on_cost_predicted_from_earlier_pairs():
     bench.judge(pairs)
     assert [p["approved"] for p in pairs] == [False] * 5 + [True, True, False]
     assert [p["paid_back"] for p in pairs[5:]] == [True, False, False]
-    assert pairs[5]["predicted_cost_seconds"] == 10.0
+    assert pairs[5]["predicted_cost_seconds"] == 15.0  # median 10 x 1.5
+
+
+def test_benchmark_refuses_to_run_while_package_updates_are_active(monkeypatch):
+    bench = _benchmark()
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        stdout="inactive\nactive\ninactive\n"))
+    assert bench.background_updates_active() == ["apt-daily.timer"]

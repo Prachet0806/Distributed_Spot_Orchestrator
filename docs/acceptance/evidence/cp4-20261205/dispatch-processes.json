@@ -1,0 +1,19 @@
+{
+  "aws": "NOT_RUN",
+  "level": "production scheduler with simulated blocked provider work",
+  "rounds": 3,
+  "concurrent_jobs": 10,
+  "overlapping_interruptions": 2,
+  "fixture_processes": 10,
+  "samples": [
+    0.025576216999979806,
+    0.02590423499998451,
+    0.02603689399995801,
+    0.02634597799999483,
+    0.09238007600004039,
+    0.09448671900003092
+  ],
+  "p95_seconds": 0.09448671900003092,
+  "max_seconds": 0.09448671900003092,
+  "passed": true
+}

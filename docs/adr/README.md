@@ -1,4 +1,4 @@
-# ADRs 006–024 — V2 behavioral freeze
+# ADRs 006–026 — V2 behavioral freeze
 
 | ADR | Decision |
 | --- | --- |
@@ -21,6 +21,9 @@
 | 022 | Overhead = (migrated-baseline)/baseline; P95 ≤20% over SHORT/MEDIUM/LONG/STATEFUL × CPU/IO × ckpt-size × same/cross matrix |
 | 023 | Prometheus /metrics canonical; CloudWatch for infra/AWS-native only; no CloudWatch-agent gate on correctness |
 | 024 | V1 execution and compatibility removed immediately by owner request; live qualification gates retained |
+| 025 | Remaining-work gate: arbitrage needs a measured (≥3 timestamped beats over ≥120s), confident (≥0.5), fresh (≤300s) estimate; short band and overhead ceiling use the fastest-pace lower bound |
+| 026 | Migration cost model: costs over the conservative horizon; transfer time = 2×size/bandwidth; hourly hazard × bounded loss for interruptions; failure rate, speed ratio and price-stability window; split source/target overhead billing; decimal GB |
+| 027 | Payback: measured P95 cutover per checkpoint-size band and post-restore slowdown feed the cost model; CP4 judges whether approved migrations paid back, predicting cost only from earlier pairs |
 
 Each file `ADR-0xx-*.md` holds context + consequences. Behavioral baseline
 values live in `config/v2_baseline.yaml`; placement ranking values live in

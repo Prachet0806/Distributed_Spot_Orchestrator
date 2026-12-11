@@ -2,9 +2,9 @@
 
 CP4 (ADR-027) asks whether migrations the policy would approve pay back.
 Each pair's cost is predicted only from earlier pairs (P95 of their added
-time), as the controller predicts it from history. A pair is approved when
-the work left at the decision point covers that cost within the overhead
-limit; it paid back when its real added time did. Pairs the rule would
+time once 20 exist, median x 1.5 before that), as the controller predicts
+it from history. A pair is approved when the work left at the decision
+point covers that cost within the overhead limit; it paid back when its real added time did. Pairs the rule would
 refuse are reported as must-defer and are not judged.
 """
 
@@ -20,6 +20,8 @@ CP4_MINIMUM_PAIRS = 20
 COMPLETION_OVERHEAD_LIMIT = 0.20
 WARMUP_PAIRS = 5  # history needed before a cost prediction exists
 PAYBACK_RATE_REQUIRED = 0.95
+CONFIDENT_SAMPLES = 20  # same rule as migration_history.conservative_cost
+SMALL_SAMPLE_MARGIN = 1.5
 
 
 def p95(values):
@@ -27,11 +29,33 @@ def p95(values):
     return ordered[math.ceil(0.95 * len(ordered)) - 1]
 
 
+# These can replace a binary the job has mapped; CRIU then refuses to restore it.
+BACKGROUND_UPDATE_UNITS = ("unattended-upgrades.service", "apt-daily.timer", "apt-daily-upgrade.timer")
+
+
+def background_updates_active():
+    try:
+        states = subprocess.run(
+            ["systemctl", "is-active", *BACKGROUND_UPDATE_UNITS],
+            capture_output=True, text=True,
+        ).stdout.split()
+    except FileNotFoundError:  # no systemd
+        return []
+    return [unit for unit, state in zip(BACKGROUND_UPDATE_UNITS, states) if state == "active"]
+
+
+def predicted_cost(samples):
+    # Below 20 samples P95 is just the slowest pair; use median x margin.
+    if len(samples) >= CONFIDENT_SAMPLES:
+        return p95(samples)
+    return statistics.median(samples) * SMALL_SAMPLE_MARGIN
+
+
 def judge(pairs):
     """Annotate pairs in run order with the payback verdict."""
     for index, pair in enumerate(pairs):
         earlier = [p["added_seconds"] for p in pairs[:index]]
-        predicted = p95(earlier) if len(earlier) >= WARMUP_PAIRS else None
+        predicted = predicted_cost(earlier) if len(earlier) >= WARMUP_PAIRS else None
         remaining = pair["remaining_seconds"]
         pair["predicted_cost_seconds"] = predicted
         pair["approved"] = predicted is not None and remaining * COMPLETION_OVERHEAD_LIMIT >= predicted
@@ -85,6 +109,9 @@ def main():
     args = parser.parse_args()
     if args.pairs < 1 or args.ticks < 200:
         parser.error("positive pairs and at least 200 ticks required")
+    active = background_updates_active()
+    if active:
+        parser.error("disable background package updates first: " + ", ".join(active))
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     report = {

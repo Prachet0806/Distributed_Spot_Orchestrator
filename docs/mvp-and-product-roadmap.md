@@ -7,22 +7,12 @@ not a successful CRIU migration, AWS qualification, or a demonstrated saving.
 
 ## Current release decision
 
-**Current acceptance estimate: 80% complete, 20% remaining.** Pre-AWS work is
-approximately 94% complete. **CP1–CP3 passed locally**, with fixed aggregate
-storage quotas, CLI recovery, eight response-loss drills and ten native hardened
-migrations. See the [acceptance report](cp1-cp3-local-acceptance.md).
-The [weighted score and six checkpoints](mvp-completion-checkpoints.md)
-are the current progress baseline and remaining-effort estimate. They supersede
-older historical percentages and estimates; AWS remains the final checkpoint.
-
-**Not ready to release as an MVP.** All 24 audited P1/P2 findings have
-implementation changes. The F07 restore defects are fixed. Native offline
-qualification passes for the declared fixture/runtime pair; deployed AMI
-qualification remains in final AWS acceptance. See [current native evidence](cp1-cp3-local-acceptance.md).
-Live AWS deployment/testing remains the final acceptance step, M5.
-
-Implementation fixes do not establish cloud qualification; release status is
-based on the checkpoint acceptance evidence.
+**Not ready to release as an MVP.** Current score, open gates and evidence
+live only in the [completion checkpoint tracker](mvp-completion-checkpoints.md);
+this roadmap does not restate them. CP1–CP3 passed locally (see the
+[acceptance report](cp1-cp3-local-acceptance.md)). Live AWS deployment and
+testing (M5, tracked as CP6) remain the final acceptance step. Implementation
+fixes do not establish cloud qualification.
 
 ## Bounded MVP definition
 

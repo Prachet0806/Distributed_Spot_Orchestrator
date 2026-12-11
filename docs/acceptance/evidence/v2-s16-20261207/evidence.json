@@ -1,0 +1,24 @@
+{
+  "branch": "V2",
+  "base_commit": "f45aec4b73f1b7df2966f66be3288a4de38a29bf",
+  "source_patch": "source.patch",
+  "source_patch_sha256": "fcd65638a63baaaead8b33fbe067bbc6ee16743f27255690c9f07bc683af1c4e",
+  "dependency_lock": "requirements-dev-linux.lock",
+  "dependency_lock_sha256": "bb9b1f6f155d55db32d2835e50542dbf465935ed4097e6537eee714999597fe0",
+  "environment": {
+    "image_digest": "sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370",
+    "effective_uid": 1000,
+    "provider_effects": "emulated",
+    "python": "3.10.22",
+    "platform": "linux"
+  },
+  "report": "s16-linux.xml",
+  "console": "s16-linux.log",
+  "passed": 551,
+  "skipped": 5,
+  "failed": 0,
+  "errors": 0,
+  "elapsed_seconds": 209.239,
+  "s16_regression_cases": 14,
+  "cp4": "Pending"
+}

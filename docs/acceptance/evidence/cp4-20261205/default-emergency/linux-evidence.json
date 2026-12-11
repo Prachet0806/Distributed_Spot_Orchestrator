@@ -1,0 +1,94 @@
+{
+  "kernel": "5.15.0-203-generic",
+  "criu": "Version: 4.2",
+  "criu_sha256": "4fa118db7dc6b794786cac9a96c644fd460cf6ceadb2761097c51260840db6bb",
+  "python": "Python 3.10.12",
+  "libc": "ldd (Ubuntu GLIBC 2.35-0ubuntu3.18) 2.35",
+  "evidence_level": "real-criu-native",
+  "aws": "NOT_RUN",
+  "worker_isolation": "PID and mount namespaces",
+  "checks": [
+    {
+      "source_control_integrity": true
+    },
+    {
+      "target_control_integrity": true
+    },
+    {
+      "host": "source",
+      "uid": 62000,
+      "quota_verified": true,
+      "control_and_tmpfs_denied": true,
+      "network_denied": true
+    }
+  ],
+  "control_digest": "sha256:cf6b386ec5ee963d69ebf2185214da1f73b8231041608554f886185e67af38ff",
+  "workload_sha256": "f6855b3f989ab77497045af78e6bfc400fa9c95ab5e46e1ec7d76bc8d2a1b0a1",
+  "hardened": true,
+  "interruption": {
+    "source": "eventbridge",
+    "provider_event_id": "eb195bae-2aea-4300-aa17-e38bb7335660",
+    "event_id": "spot-interruption:fixture:i-00000000000000001:epoch-0",
+    "imds_polling": false,
+    "registry_notice": {
+      "kind": "interruption",
+      "detected_at": "2026-12-05T16:31:10Z",
+      "instance_id": "i-00000000000000001",
+      "source": "eventbridge",
+      "action": "terminate",
+      "execution_epoch": 0
+    },
+    "absolute_deadline": "2026-12-05T16:32:50+00:00",
+    "regime": "EMERGENCY",
+    "safety_margin_seconds": 30.0,
+    "available_at_planning_seconds": 99.583659,
+    "uses_default_safety_margin": true,
+    "plan_id": "plan-e981bf8cc3aa4ff3"
+  },
+  "outcome": "FAILED",
+  "elapsed_to_rejection_seconds": 0.7948121300000004,
+  "deadline_exceeded": true,
+  "failed_step": null,
+  "failure": "no operation receipt",
+  "registry_state": "RUNNING",
+  "source_after_failure": {
+    "same_process": true,
+    "contained": false
+  },
+  "restore_log_tail": null,
+  "cli_journeys": [
+    {
+      "arguments": [
+        "run",
+        "--name",
+        "fixture",
+        "--job-id",
+        "fixture",
+        "--script",
+        "/tmp/spot-linux-lab-t4vcyu6o/workload.py"
+      ],
+      "returncode": 0,
+      "output": "admitted fixture (ADMITTED; awaiting worker provisioning)\nstatus: python scripts/spotctl.py status --name fixture\nINFO:botocore.credentials:Found credentials in environment variables.\nINFO:botocore.configprovider:Found endpoint for dynamodb via: environment_global.\n"
+    },
+    {
+      "arguments": [
+        "status",
+        "--name",
+        "fixture"
+      ],
+      "returncode": 0,
+      "output": "job:     fixture\nstate:   PENDING\nregion:  us-east-1\nepoch:   0\nactive:  None\nprogress:None\ncontract: cpu=1 mem_mb=1024 gpu=False\nINFO:botocore.credentials:Found credentials in environment variables.\nINFO:botocore.configprovider:Found endpoint for dynamodb via: environment_global.\n"
+    },
+    {
+      "arguments": [
+        "recover",
+        "--name",
+        "fixture",
+        "--action",
+        "fail"
+      ],
+      "returncode": 1,
+      "output": "INFO:botocore.credentials:Found credentials in environment variables.\nINFO:botocore.configprovider:Found endpoint for dynamodb via: environment_global.\nrecovery requires a quarantined job\n"
+    }
+  ]
+}

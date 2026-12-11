@@ -1,0 +1,110 @@
+{
+  "1": [
+    {
+      "pack_seconds": 3.829514195000229,
+      "verify_seconds": 0.4643544819991803,
+      "bytes": 67129594
+    },
+    {
+      "pack_seconds": 3.7735736800004815,
+      "verify_seconds": 0.16597875299885345,
+      "bytes": 67129594
+    },
+    {
+      "pack_seconds": 3.6425453369993193,
+      "verify_seconds": 0.16608696500043152,
+      "bytes": 67129594
+    },
+    {
+      "pack_seconds": 3.5051277139991726,
+      "verify_seconds": 0.16448996899998747,
+      "bytes": 67129594
+    },
+    {
+      "pack_seconds": 3.283995084999333,
+      "verify_seconds": 0.17179217400007474,
+      "bytes": 67129594
+    }
+  ],
+  "3": [
+    {
+      "pack_seconds": 3.666033007000806,
+      "verify_seconds": 0.1620377790004568,
+      "bytes": 67129594
+    },
+    {
+      "pack_seconds": 3.273833991999709,
+      "verify_seconds": 0.15604068500033463,
+      "bytes": 67129594
+    },
+    {
+      "pack_seconds": 3.1974237900012668,
+      "verify_seconds": 0.16131143999882624,
+      "bytes": 67129594
+    },
+    {
+      "pack_seconds": 3.2051911010003096,
+      "verify_seconds": 0.1683092819985177,
+      "bytes": 67129594
+    },
+    {
+      "pack_seconds": 3.1459340319997864,
+      "verify_seconds": 0.15490797200072848,
+      "bytes": 67129594
+    }
+  ],
+  "6": [
+    {
+      "pack_seconds": 3.435086734998549,
+      "verify_seconds": 0.15593592900040676,
+      "bytes": 67129635
+    },
+    {
+      "pack_seconds": 3.41857944900039,
+      "verify_seconds": 0.1609185620000062,
+      "bytes": 67129635
+    },
+    {
+      "pack_seconds": 3.192079032000038,
+      "verify_seconds": 0.18132543499996245,
+      "bytes": 67129635
+    },
+    {
+      "pack_seconds": 3.4063175520004734,
+      "verify_seconds": 0.17643836000024749,
+      "bytes": 67129635
+    },
+    {
+      "pack_seconds": 3.772206718000234,
+      "verify_seconds": 0.16340959399894928,
+      "bytes": 67129635
+    }
+  ],
+  "9": [
+    {
+      "pack_seconds": 3.3950817519998964,
+      "verify_seconds": 0.16040385400083323,
+      "bytes": 67129623
+    },
+    {
+      "pack_seconds": 3.539284234999286,
+      "verify_seconds": 0.14555275900056586,
+      "bytes": 67129623
+    },
+    {
+      "pack_seconds": 3.651883447999353,
+      "verify_seconds": 0.2505675650008925,
+      "bytes": 67129623
+    },
+    {
+      "pack_seconds": 3.4685727850010153,
+      "verify_seconds": 0.1864082550000603,
+      "bytes": 67129623
+    },
+    {
+      "pack_seconds": 3.6580776650007465,
+      "verify_seconds": 0.17248317599842267,
+      "bytes": 67129623
+    }
+  ]
+}

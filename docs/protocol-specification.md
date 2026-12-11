@@ -61,6 +61,11 @@ PLANNED → PRECHECKING → CHECKPOINTING → PERSISTING
 → VALIDATING → ACTIVATING → FINALIZING → SUCCESS
 ```
 
+Emergency plans run (CHECKPOINTING → PERSISTING) ∥ PROVISIONING. Elective
+(arbitrage and proactive) plans run PRECHECKING → PROVISIONING →
+CHECKPOINTING → PERSISTING → TRANSFERRING, so the target is launched while the
+source still runs and only the dump freezes the workload.
+
 Terminal alternatives:
 
 ```text
@@ -130,6 +135,11 @@ PLANNED → PRECHECKING → CHECKPOINTING → PERSISTING
 → PROVISIONING → TRANSFERRING → RESTORING → FENCING
 → VALIDATING → ACTIVATING → FINALIZING → SUCCESS
 ```
+
+Emergency plans run (CHECKPOINTING → PERSISTING) ∥ PROVISIONING. Elective
+(arbitrage and proactive) plans run PRECHECKING → PROVISIONING →
+CHECKPOINTING → PERSISTING → TRANSFERRING, so the target is launched while the
+source still runs and only the dump freezes the workload.
 
 Terminal alternatives:
 ```text
@@ -1165,6 +1175,8 @@ effective_deadline = min(step_timeout_deadline, plan.expires_at, absolute_deadli
 
 Exception: once FENCING has begun, its completion takes precedence over all three bounds because partial fencing is unsafe (Protocol #4 §6.6).
 
+`absolute_deadline` applies only to the deadline-bound steps (PRECHECK, CHECKPOINT, PERSIST; §24.1). After the checkpoint is durable, later steps are bounded by step timeouts and plan expiry only. An emergency plan expires `emergency_ttl_seconds` after its `absolute_deadline`, never before it.
+
 ## 10.4 Join Semantics
 
 V2 supports:
@@ -2054,6 +2066,30 @@ multi-region pilot. The feasibility critical path uses
 `ingestion_skew_margin` (default 5 s, same config block) covers clock skew
 between the worker IMDS notice, the ingestion path, and Home wall-clock.
 Emergency plans with no computable deadline are infeasible — never zero.
+
+### What the deadline bounds
+
+The source instance only has to survive until the checkpoint is durable. The
+deadline therefore bounds the **deadline-bound steps** PRECHECK, CHECKPOINT
+and PERSIST (`orchestrator.deadlines.DEADLINE_BOUND_STEPS`). PROVISION runs
+alongside them. TRANSFER, RESTORE, FENCE, VALIDATE and ACTIVATE may finish
+after the provider reclaims the source. FENCE still requires epoch
+invalidation and an identity-bound proof that the source is dead before the
+target is activated. The same model is used by:
+
+| Check | Rule |
+|---|---|
+| Feasibility at decision time | deadline-bound estimates + safety margin ≤ remaining budget; an unknown deadline-bound estimate is INSUFFICIENT_EVIDENCE |
+| Plan | `estimated_critical_path_seconds` = sum of deadline-bound estimates; missing checkpoint estimate falls back to the workload estimate, missing persist to 15 s |
+| Coordinator gates and retry backoff | enforce the budget only while a deadline-bound step is pending; record `deadline_remaining_at_durable` when PERSIST succeeds |
+| Emergency replan | skipped when the remaining budget cannot cover the deadline-bound steps again |
+
+### Migration latency optimizations
+
+- **Standby checkpoint (O3).** On a rebalance recommendation the controller takes one keep-running checkpoint per epoch (`criu_wrapper.sh snapshot`, id `chk-standby-<job>-<epoch>`) and persists it. Feasibility counts it as already durable. The emergency coordinator uses it only when a fresh dump does not fit the deadline or fails; the job then loses the progress made since the standby.
+- **Candidate pools (O6).** Every registered pool is a candidate, including other instance types and other zones of the source region, except the source's own capacity pool.
+- **Emergency lane (O7).** The emergency lane is as wide as the job lane, and interrupted jobs are submitted earliest deadline first.
+- **Pricing and prestage (O8).** Prices are per instance type and availability zone; a pool without a zone uses its type's highest zone price (the source uses the lowest). For elective plans the controller copies the local dump to the already provisioned target while it uploads; the transfer step then commits it after the target verifies every file against the durable manifest, falling back to storage on any mismatch.
 
 ---
 

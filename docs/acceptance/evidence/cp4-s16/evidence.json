@@ -1,0 +1,178 @@
+{
+  "status": "CP4 open",
+  "base_commit": "f45aec4b73f1b7df2966f66be3288a4de38a29bf",
+  "matrix_source_patch": "source.patch",
+  "matrix_source_patch_sha256": "57d7aa14bd5768b353398236ea641a704a03a29ca09f64530f2e8fb32b72cb4f",
+  "profiles": [
+    {
+      "name": "light",
+      "pairs": 3,
+      "p95_overhead": 0.1923534888787456,
+      "overhead_gate_passed": true,
+      "report": "matrix/light/benchmark.json",
+      "checkpoint_bytes": [
+        1443556,
+        1442034,
+        1444002
+      ],
+      "phase_seconds": [
+        {
+          "prechecking": 0.017914127000011604,
+          "checkpointing": 1.0312400549999978,
+          "persisting": 2.3385599990000117,
+          "provisioning": 0.2034772859999947,
+          "transferring": 1.8179659950000087,
+          "restoring": 0.5703437730000047,
+          "fencing": 0.5334634159999894,
+          "validating": 0.5911193800000092,
+          "activating": 12.312208361000003,
+          "finalizing": 0.2925421890000024
+        },
+        {
+          "prechecking": 0.012213669000004757,
+          "checkpointing": 0.9339943070000061,
+          "persisting": 2.0981790359999763,
+          "provisioning": 0.18282595799999513,
+          "transferring": 1.4092219549999925,
+          "restoring": 0.46156079599998634,
+          "fencing": 0.31658502199999816,
+          "validating": 0.43013120599999866,
+          "activating": 13.093646419999999,
+          "finalizing": 0.28794397400000094
+        },
+        {
+          "prechecking": 0.01134850699997969,
+          "checkpointing": 0.9744951579999679,
+          "persisting": 2.008919789999993,
+          "provisioning": 0.15581742900002382,
+          "transferring": 1.2705082830000265,
+          "restoring": 0.4502683239999783,
+          "fencing": 0.33646433799998476,
+          "validating": 0.5673381949999907,
+          "activating": 13.099057983000023,
+          "finalizing": 0.3069651659999977
+        }
+      ],
+      "kernel": "5.15.0-203-generic",
+      "backend": "moto-5.2.4-loopback",
+      "criu_sha256": "4fa118db7dc6b794786cac9a96c644fd460cf6ceadb2761097c51260840db6bb"
+    },
+    {
+      "name": "cpu",
+      "pairs": 3,
+      "p95_overhead": 0.14386217156002754,
+      "overhead_gate_passed": true,
+      "report": "matrix/cpu/benchmark.json",
+      "checkpoint_bytes": [
+        1442563,
+        1440596,
+        1442601
+      ],
+      "phase_seconds": [
+        {
+          "prechecking": 0.011524567000037678,
+          "checkpointing": 0.9545859790000009,
+          "persisting": 2.0239718899999843,
+          "provisioning": 0.18143820599999572,
+          "transferring": 1.395682158999989,
+          "restoring": 0.39930433299997503,
+          "fencing": 0.4614407320000282,
+          "validating": 0.4308748330000185,
+          "activating": 13.132129116999977,
+          "finalizing": 0.21942759199998818
+        },
+        {
+          "prechecking": 0.01793231999999989,
+          "checkpointing": 1.3056146360000298,
+          "persisting": 1.9485208390000253,
+          "provisioning": 0.14215064900008656,
+          "transferring": 1.2699256199999809,
+          "restoring": 0.3921702860000096,
+          "fencing": 0.3953896870000335,
+          "validating": 0.40532063199998447,
+          "activating": 12.080577444000028,
+          "finalizing": 0.2915549550000378
+        },
+        {
+          "prechecking": 0.01933380399998441,
+          "checkpointing": 0.9340135810000447,
+          "persisting": 2.1095840090000593,
+          "provisioning": 0.18452709799998956,
+          "transferring": 1.7875170179999031,
+          "restoring": 0.3709360819999574,
+          "fencing": 0.3444052259999353,
+          "validating": 0.41509177399996133,
+          "activating": 13.392802535999976,
+          "finalizing": 0.339919196999972
+        }
+      ],
+      "kernel": "5.15.0-203-generic",
+      "backend": "moto-5.2.4-loopback",
+      "criu_sha256": "4fa118db7dc6b794786cac9a96c644fd460cf6ceadb2761097c51260840db6bb"
+    },
+    {
+      "name": "resident64",
+      "pairs": 3,
+      "p95_overhead": 0.39166630974895184,
+      "overhead_gate_passed": false,
+      "report": "matrix/resident64/benchmark.json",
+      "checkpoint_bytes": [
+        68625974,
+        68626331,
+        68625152
+      ],
+      "phase_seconds": [
+        {
+          "prechecking": 0.01607868399992185,
+          "checkpointing": 3.339715106999961,
+          "persisting": 6.9366762060000156,
+          "provisioning": 0.1468703519999508,
+          "transferring": 3.8903365209999947,
+          "restoring": 0.5459315859999379,
+          "fencing": 0.5871223569999984,
+          "validating": 0.38173747200005437,
+          "activating": 13.053892408000024,
+          "finalizing": 0.5315078639999911
+        },
+        {
+          "prechecking": 0.011018830000011803,
+          "checkpointing": 2.0506451740000102,
+          "persisting": 5.529879592999919,
+          "provisioning": 0.16797261500005334,
+          "transferring": 3.7638647759999913,
+          "restoring": 0.5097852590000684,
+          "fencing": 0.3299112529999775,
+          "validating": 0.4500234349999346,
+          "activating": 13.07502282400003,
+          "finalizing": 0.3720213999999942
+        },
+        {
+          "prechecking": 0.011054010999941966,
+          "checkpointing": 2.3020324540000274,
+          "persisting": 5.704271862000041,
+          "provisioning": 0.13844649499992556,
+          "transferring": 3.3547283380000863,
+          "restoring": 0.7605053190000035,
+          "fencing": 0.43554417299992565,
+          "validating": 0.56829176500014,
+          "activating": 12.197718105999911,
+          "finalizing": 0.3259053980000317
+        }
+      ],
+      "kernel": "5.15.0-203-generic",
+      "backend": "moto-5.2.4-loopback",
+      "criu_sha256": "4fa118db7dc6b794786cac9a96c644fd460cf6ceadb2761097c51260840db6bb"
+    }
+  ],
+  "spotlake": "Public anonymous ListObjects and sample GET returned HTTP 403 AccessDenied",
+  "risk_replay": "advisor-offline-replay.json",
+  "risk_fixture": "advisor-offline-risk-evidence.json",
+  "risk_tests": {
+    "tests": 13,
+    "failures": 0,
+    "report": "risk-input-tests.xml"
+  },
+  "dispatch_acceptance": "Pending: requires ten controller-managed jobs, overlapping notices, and real migration effects.",
+  "local_soak": "Pending: no 24-hour continuous acceptance run.",
+  "provider_qualification": "Local emulation only"
+}

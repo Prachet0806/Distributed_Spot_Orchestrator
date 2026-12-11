@@ -1,0 +1,85 @@
+{
+  "branch": "V2",
+  "base_commit": "f45aec4b73f1b7df2966f66be3288a4de38a29bf",
+  "source_patch": "source-final.patch",
+  "source_patch_sha256": "b4610f96fa6790f896008831486ce306b9381423df6f4bb51e8d22dbfe94d71f",
+  "python_lock": "requirements-dev-linux.lock",
+  "python_lock_sha256": "bb9b1f6f155d55db32d2835e50542dbf465935ed4097e6537eee714999597fe0",
+  "restore_non_root": {
+    "report": "restore-linux.xml",
+    "passed": 12,
+    "skipped": 0,
+    "failed": 0,
+    "errors": 0,
+    "seconds": 1.305
+  },
+  "full_non_root": {
+    "report": "full-final-linux.xml",
+    "passed": 540,
+    "skipped": 5,
+    "failed": 0,
+    "errors": 0,
+    "seconds": 230.398,
+    "python": "3.10.22",
+    "uid": 1000,
+    "image": "python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370",
+    "warnings_reported": 0
+  },
+  "service_lab_windows": {
+    "report": "services-final-windows/services.xml",
+    "passed": 44,
+    "skipped": 0,
+    "failed": 0,
+    "errors": 0,
+    "seconds": 204.718
+  },
+  "coordinator_crash_cases": {
+    "count": 18,
+    "provider_effects": "emulated"
+  },
+  "terraform": {
+    "format": "passed",
+    "init_without_backend": "passed",
+    "validate": "passed",
+    "warnings": "Existing DynamoDB key arguments are deprecated.",
+    "checkov": {
+      "passed": 143,
+      "failed": 0,
+      "skipped": 6,
+      "parsing_errors": 0,
+      "resource_count": 54,
+      "checkov_version": "3.2.495"
+    }
+  },
+  "dispatch_probe": {
+    "report": "dispatch-fixture.json",
+    "fixture_processes": 10,
+    "overlapping_interruptions": 2,
+    "samples": 60,
+    "p95_seconds": 0.027339399966876954,
+    "max_seconds": 0.0361198999453336,
+    "provider_delays": "simulated"
+  },
+  "release_gates": {
+    "hosted_ci": "Pending on a published revision.",
+    "protocol_acceptance": "Partial. Emulated crash and recovery cases are local evidence. S16 typed plan rehydration and step resume remain open.",
+    "cp4": "Open. Representative native workload measurements, live-like dispatch, local soak and calibrated risk evidence are outstanding.",
+    "native_preflight": {
+      "level": "real-linux",
+      "status": "BLOCKED",
+      "reason": "Linux root with CRIU and SSH server required"
+    },
+    "cp5": "Open. Requires CP4 acceptance, source freeze and independent operator.",
+    "cp6": "Open. Requires the frozen candidate and a dedicated account with approved limits and teardown.",
+    "release": "HOLD"
+  },
+  "service_lab_linux_before_ack_timeout_adjustment": {
+    "report": "services/services.xml",
+    "passed": 44,
+    "skipped": 0,
+    "failed": 0,
+    "errors": 0,
+    "source_patch": "source.patch",
+    "source_patch_sha256": "a917839f6687efcd236fac80082aa34ee6a2f90c20b616580567fd612dcefc15"
+  }
+}

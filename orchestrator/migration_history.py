@@ -1,5 +1,6 @@
 from common_time import utc_now
 import logging
+import statistics
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -73,6 +74,22 @@ class MigrationRecord:
 NON_CUTOVER_STEPS = {"prechecking", "provisioning"}
 # Upper bounds of checkpoint-size bands; cutover time is compared within one.
 SIZE_BANDS_BYTES = (16 << 20, 128 << 20, 1 << 30, float("inf"))
+
+
+# Below this many samples P95 is just the slowest one, so a single outlier
+# would decide every later migration; use the median with a margin instead.
+CONFIDENT_SAMPLES = 20
+SMALL_SAMPLE_MARGIN = 1.5
+
+
+def conservative_cost(samples) -> float:
+    """ADR-027 predicted cost: P95 from CONFIDENT_SAMPLES on, else median x margin."""
+    from orchestrator.recovery_feasibility import _percentile
+
+    ordered = sorted(samples)
+    if len(ordered) >= CONFIDENT_SAMPLES:
+        return _percentile(ordered, 95.0)
+    return statistics.median(ordered) * SMALL_SAMPLE_MARGIN
 
 
 def size_band(size_bytes) -> float:
@@ -225,20 +242,19 @@ class MigrationHistory:
         # is counted twice (conservative); use phase wall-clock if it matters.
         return size, sum(s.get("duration_seconds") or 0.0 for s in steps)
 
-    def cutover_p95(self, size_bytes, min_samples: int = 5) -> float | None:
-        """ADR-027: P95 seconds of lost progress for successful arbitrage
-        migrations in the same checkpoint-size band; None below min_samples."""
-        from orchestrator.recovery_feasibility import _percentile
-
+    def cutover_estimate(self, size_bytes, min_samples: int = 5) -> float | None:
+        """ADR-027: predicted seconds of lost progress (conservative_cost) for
+        successful arbitrage migrations in the same checkpoint-size band;
+        None below min_samples."""
         band = size_band(size_bytes)
-        samples = sorted(
+        samples = [
             seconds for size, seconds in (
                 self._cutover(r) or (None, None) for r in self._records
                 if r.outcome == MigrationOutcome.SUCCESS and r.regime == "ARBITRAGE"
             )
             if size is not None and size_band(size) == band
-        )
-        return _percentile(samples, 95.0) if len(samples) >= min_samples else None
+        ]
+        return conservative_cost(samples) if len(samples) >= min_samples else None
 
     def record_restore_rate(self, job_id: str, execution_epoch: int, ratio: float):
         """Attach the measured post-restore rate ratio to the successful
