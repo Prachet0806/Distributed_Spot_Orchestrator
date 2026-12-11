@@ -163,6 +163,8 @@ case "$CMD" in
     ;;
   preflight)
     need_criu || { echo "passed=false"; exit 1; }
+    # The orchestrator pulls checkpoints as a tar stream (worker/transport.py).
+    command -v tar >/dev/null 2>&1 || { echo "tar binary not found" >&2; echo "passed=false"; exit 1; }
     {
       echo -n "criu_version="
       criu --version 2>/dev/null | head -n1 | awk '{print $NF}'

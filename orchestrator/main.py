@@ -74,7 +74,7 @@ from orchestrator.recovery_feasibility import (
 from orchestrator.transfer_manager import TransferManager
 from orchestrator.risk_evidence import UNKNOWN_INTERRUPTION_RISK
 from orchestrator.validator import Validator
-from orchestrator.watcher import SpotPriceWatcher, pool_price, usable_price
+from orchestrator.watcher import SpotPriceWatcher, pool_price, target_pool_price, usable_price
 from orchestrator.workload_estimator import (
     EstimatorConfig,
     WorkloadEstimator,
@@ -1400,7 +1400,7 @@ def _run_job_iteration(context, job, prices, now, price_sample):
             r == current_region and itype == source_type and zone in ("", source_zone)
         ):
             continue
-        price = pool_price(prices.get(r, {}), itype, zone)
+        price = target_pool_price(prices.get(r, {}), itype, zone)
         if price is None:
             continue
         candidate_prices[pool_id] = price
@@ -2309,6 +2309,10 @@ def main():
     # the in-process list. Without this every migration outcome is lost
     # on restart (Risk Model feedback loop starved).
     history.storage = history_store
+    try:
+        log.info("Loaded %d migration history records", history.load_from_storage())
+    except Exception as exc:  # history only sharpens estimates; defaults still apply
+        log.warning("Migration history not loaded: %s", exc)
     pool_store = PoolRegistryStore(dynamodb_resource=dynamodb_resource)
     # O6: price every registered pool's instance type, not only the default.
     watcher.types_provider = lambda: {

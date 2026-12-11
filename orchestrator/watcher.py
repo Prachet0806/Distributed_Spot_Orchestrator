@@ -47,6 +47,19 @@ def pool_price(entry, instance_type, zone="", pick=max):
     return pick(values) if values else None
 
 
+def target_pool_price(entry, instance_type, zone=""):
+    """A target pool's price plus one standard deviation of recent prices, so
+    a gap that is only price noise does not justify a migration.
+    shortcut: volatility is tracked per region for the primary instance type,
+    not per pool; track it per pool if pool types diverge a lot."""
+    price = pool_price(entry, instance_type, zone)
+    if price is None:
+        return None
+    volatility = entry.get("volatility")
+    ok = isinstance(volatility, (int, float)) and math.isfinite(volatility) and volatility > 0
+    return price + (float(volatility) if ok else 0.0)
+
+
 class SpotPriceWatcher:
     """
     Spot price watcher with optimizations:

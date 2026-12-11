@@ -53,6 +53,13 @@ production never runs.
    - Remaining runtime uses the mean pace over the window instead of the
      last interval. The lower bound uses three-interval spans instead of the
      single fastest interval (see ADR-025).
+   - Target pools are priced one standard deviation of recent prices high
+     (`watcher.target_pool_price`), so a gap that is only price noise does not
+     justify a move. The source keeps its current price.
+   - Migration history is reloaded from the history table at startup, so
+     measured cutover, restore slowdown and failure rate survive a restart.
+     A failed migration already costs its full overhead with no savings
+     (ADR-026), so it needs no extra term.
 
 ## Consequences
 

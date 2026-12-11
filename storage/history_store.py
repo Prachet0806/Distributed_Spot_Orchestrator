@@ -52,6 +52,9 @@ class HistoryStore:
     def get(self, migration_id: str) -> dict:
         return self._docs.get(migration_id)
 
+    def list_all(self) -> list[dict]:
+        return self._docs.all()
+
     def list_by_job(self, job_id: str) -> list[dict]:
         return self._docs.query_index("JobIndex", "job_id", job_id)
 

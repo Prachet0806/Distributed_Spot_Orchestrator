@@ -139,3 +139,21 @@ def test_benchmark_refuses_to_run_while_package_updates_are_active(monkeypatch):
     monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: SimpleNamespace(
         stdout="inactive\nactive\ninactive\n"))
     assert bench.background_updates_active() == ["apt-daily.timer"]
+
+
+def test_history_survives_a_restart_through_the_store():
+    from storage.history_store import HistoryStore
+
+    store = HistoryStore()
+    before = MigrationHistory(storage=store)
+    for seconds in (10, 11, 12, 13, 14):
+        store.save(_record(before, seconds))
+    before._records[0].restore_rate_ratio = 0.5
+    store.save(before._records[0])
+
+    after = MigrationHistory(storage=store)
+    assert after.load_from_storage() == 5
+    assert after.load_from_storage() == 0  # no duplicates
+    assert after.cutover_estimate(10 * MIB) == before.cutover_estimate(10 * MIB)
+    assert after._records[0].outcome is MigrationOutcome.SUCCESS
+    assert after._records[0].restore_rate_ratio == 0.5

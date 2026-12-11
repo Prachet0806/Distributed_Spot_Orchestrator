@@ -2,7 +2,7 @@ from common_time import utc_now
 import logging
 import statistics
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from enum import Enum
 from typing import Any
@@ -100,6 +100,28 @@ class MigrationHistory:
     def __init__(self, storage: Any = None):
         self.storage = storage
         self._records: list[MigrationRecord] = []
+
+    def load_from_storage(self) -> int:
+        """Reload persisted records so measured costs and failure rates
+        survive a restart. Returns how many were added.
+        shortcut: scans the whole table once at startup; page or window by
+        date when history reaches many thousands of records."""
+        if not self.storage:
+            return 0
+        known = {r.migration_id for r in self._records}
+        names = {f.name for f in fields(MigrationRecord)}
+        loaded = []
+        for doc in self.storage.list_all():
+            if doc.get("migration_id") in known:
+                continue
+            values = {k: v for k, v in doc.items() if k in names}
+            values["outcome"] = MigrationOutcome(values["outcome"])
+            for key in ("started_at", "completed_at"):
+                if values.get(key):
+                    values[key] = datetime.fromisoformat(values[key])
+            loaded.append(MigrationRecord(**values))
+        self._records = sorted(self._records + loaded, key=lambda r: r.started_at)
+        return len(loaded)
 
     def record_start(
         self, plan: Any, policy_decision: Any, cost_analysis: Any, feasibility: Any
@@ -217,9 +239,7 @@ class MigrationHistory:
 
     def observed_failure_rate(self, min_samples: int = 20) -> float | None:
         """Share of finished arbitrage migrations that failed or aborted (ADR-026);
-        None below min_samples. Superseded attempts are not judged.
-        shortcut: reads this process's records only, so it restarts empty;
-        load from storage if restarts are frequent."""
+        None below min_samples. Superseded attempts are not judged."""
         done = [
             r for r in self._records
             if r.completed_at and r.regime == "ARBITRAGE"

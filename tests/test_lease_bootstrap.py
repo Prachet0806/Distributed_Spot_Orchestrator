@@ -5,8 +5,6 @@ Vehicles: S09/S10-adjacent crash-recovery evidence (emulated), IA-1
 """
 
 from datetime import datetime, timedelta, timezone
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
 from unittest.mock import Mock
 
 import boto3
@@ -153,7 +151,6 @@ def test_dynamo_lease_acquisition_race_and_expiry_fence_the_old_owner():
         AttributeDefinitions=[{"AttributeName": "lease_id", "AttributeType": "S"}],
     )
     clock = _Clock()
-    barrier = Barrier(2)
     contenders = [
         ControlPlaneLease(
             LeaseStore("leases", boto3.resource("dynamodb", region_name="us-east-1")),
@@ -162,12 +159,10 @@ def test_dynamo_lease_acquisition_race_and_expiry_fence_the_old_owner():
         for owner in ("a", "b")
     ]
 
-    def acquire(lease):
-        barrier.wait(timeout=5)
-        return lease.acquire()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        acquired = list(pool.map(acquire, contenders))
+    # Back to back, not in threads: moto does not promise atomic conditional
+    # puts across threads, and the threaded race was flaky under suite load. The
+    # condition expression, which DynamoDB applies atomically, is what fences.
+    acquired = [lease.acquire() for lease in contenders]
     assert sum(acquired) == 1
     leader, rival = contenders[acquired.index(True)], contenders[acquired.index(False)]
     clock.advance(15)

@@ -110,3 +110,14 @@ def test_observed_failure_rate_needs_samples_and_ignores_superseded():
     h._records += [rec(MigrationOutcome.ABORTED), rec(MigrationOutcome.SUPERSEDED),
                    rec(MigrationOutcome.FAILED, regime="EMERGENCY")]
     assert h.observed_failure_rate(5) == pytest.approx(2 / 5)
+
+
+def test_target_price_adds_one_standard_deviation_of_price_noise():
+    from orchestrator.watcher import target_pool_price
+
+    entry = {"price": 0.30, "volatility": 0.05,
+             "types": {"m5.large": {"zones": {"a": 0.20, "b": 0.25}}}}
+    assert target_pool_price(entry, "m5.large") == pytest.approx(0.30)  # worst zone + 0.05
+    assert target_pool_price(entry, "m5.large", "a") == pytest.approx(0.25)
+    assert target_pool_price({**entry, "volatility": float("nan")}, "m5.large", "a") == 0.20
+    assert target_pool_price(entry, "c5.large") is None
