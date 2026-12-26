@@ -28,9 +28,7 @@ flowchart LR
 
 ## Status
 
-**Not releasable.** CP4 is open: the 64 MiB resident-state profile exceeds the
-20% completion-overhead gate, and the ten-job native dispatch, 24-hour soak and
-risk calibration have not run. CP5 release freeze (including S16 disposition)
+**Not releasable.** CP4 is still open. CP5 release freeze (including S16 disposition)
 and CP6 live AWS acceptance follow. The
 [completion checkpoint tracker](docs/mvp-completion-checkpoints.md) is the
 single source for current score, gates and evidence; other documents link to it

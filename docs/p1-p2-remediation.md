@@ -32,7 +32,7 @@ declared native profile; deployed AMI and AWS qualification remain open.
 | F21 — Retention/spool leaks | P2 | `maintenance.py`, `checkpoint_manager.py`, `checkpoint_store.py`, `s3_manager.py`: scheduled retention, checkpoint locks/GC claims, owned local spool cleanup, all object versions and delete markers removed | Lock/GC exclusion, quarantine retention and versioned S3 deletion tests; live retention drill remains CP6 |
 | F22 — Invalid contract reaches paid allocation | P2 | `admission.py`, `main.py`, `worker_execution.py`: validate script existence/syntax/digest, GPU/storage/recovery constraints, baked workload allowlist before provisioning; recheck bytes before launch | Invalid requests create no job; changed script rejected before transport or allocation |
 | F23 — Health always green | P2 | `health.py`, `main.py`: initialization, lease, loop age, job errors, recovery and cleanup backlog govern `/health` and `/ready`; `/live` reports liveness only | HTTP 503→200 regression plus lease/staleness/backlog tests |
-| F24 — Optional demo still creates invalid SG | P2 | `infra/aws/networking.tf`, `main.tf`, `outputs.tf`: SG count and references conditional on demo worker flag | Terraform validate and tracked-file format checks; no apply performed |
+| F24 — Optional demo still creates invalid SG | P2 | Resolved by removing the optional demo worker and its security group | Terraform validate and tracked-file format checks; no apply performed |
 
 ## Historical validation record — 2026-11-25
 

@@ -1,0 +1,33 @@
+{
+  "aws": "NOT_RUN",
+  "profile": {
+    "ticks": 8000,
+    "work_per_tick": 10000,
+    "resident_mib": 64,
+    "sleep_per_tick": 0.02
+  },
+  "pairs": [],
+  "complete": false,
+  "requested_pairs": 25,
+  "cp4_minimum_pairs": 20,
+  "warmup_pairs": 5,
+  "payback_rate_required": 0.95,
+  "completion_overhead_limit": 0.2,
+  "hardened_cli": true,
+  "ticks": 8000,
+  "sittings": 2,
+  "interrupted": [
+    {
+      "pair": 1,
+      "sitting": 1
+    }
+  ],
+  "sample_count": 0,
+  "approved_pairs": 0,
+  "must_defer_pairs": 0,
+  "payback_rate": null,
+  "must_defer_correct": 0,
+  "passed": false,
+  "cp4_profile_passed": false,
+  "failure": "pair 1: CalledProcessError: Command '['/root/project/.venv-native/bin/python', '/root/cp4-s16/source-long/scripts/linux_lab.py', '--ticks', '8000', '--work-per-tick', '10000', '--resident-mib', '64', '--output', '/root/cp4-s16/evidence/long-64mib/resident64-240s/pair-1-migration', '--hardened', '--cli']' returned non-zero exit status 1."
+}

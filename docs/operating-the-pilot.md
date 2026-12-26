@@ -34,6 +34,16 @@ runtime; changing a pool does not silently repin those jobs. The configured
 in another region. Configure both SSH private key and known-hosts paths; the
 interruption monitor uses that transport too.
 
+### Worker SSH host keys
+
+The controller creates a new SSH host key for each worker it launches, passes
+it in the worker's EC2 user data, and pins the public half to the worker's
+address in the file at `SSH_KNOWN_HOSTS_PATH`. The public half is also stored
+in the instance's `host_key` tag, so a restarted controller can pin it again.
+The controller must be able to write that file. Restrict
+`ec2:DescribeInstanceAttribute`, which can read user data, and who may change
+tags. Canary workers that you start yourself need their own entry in the file.
+
 `storage_gb` is provisioned root-volume capacity. The qualified workload profile
 separately enforces **1 GiB and 8,192 inodes** for UID 62000, a 64 MiB per-file
 limit, and reserved control/receipt space. Increasing root volume size does not
@@ -111,6 +121,9 @@ python scripts/spotctl.py results --name JOB_ID --output ./pilot-output.log
 python scripts/spotctl.py cancel --name JOB_ID
 ```
 
+A job that cannot start yet shows the reason as `waiting:` in `status`. If AWS
+refuses a launch, the controller tries again after five minutes.
+
 Use the returned **job ID** in subsequent commands. `--name` on lookup commands
 currently means registry job ID. For reproducible identifiers, pass `--job-id`
 on submission. Optional runtime constraints are `--runtime-digest`,
@@ -168,6 +181,14 @@ operational states; an explicit `--states` filter can exclude recovery/terminal
 cleanup, so use it only for diagnosis.
 
 Normal jobs use a bounded execution pool with separate emergency slots.
+Jobs that waited longest go first, so more jobs than slots still all run.
+Every five minutes the controller also lists the EC2 instances tagged
+`managed_by=spot-arbitrage-v2`. One that no job owns, is older than 15 minutes
+and is seen twice is logged as a `leaked instance` and counted as
+`leaked_instances` in the health report, which then says not ready. The
+controller never stops it: check the instance, then terminate it yourself. Run
+only one deployment per AWS account and do not give canaries this tag, or they
+are reported too.
 Reconciliation/retention run in a separate background worker. Same-job execution
 is serialized, and emergency preemption is permitted only before fencing.
 These are scheduling mechanisms; CP4/CP6 establish supported scale and latency.

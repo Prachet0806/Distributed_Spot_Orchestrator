@@ -15,5 +15,8 @@ here and update the tracker link rather than editing these files.
 | `cp4-retest-20261205/` | CP4 retest | One migration pair log |
 | `cp4-qualified-20261205/` | CP4 rerun with measured phases and SSH reuse | Paired benchmark, dispatch, emergency drill, risk tests |
 | `cp4-s16/` | CP4 native matrix at `f45aec4` | Matrix log and analysis, codec probe, offline Advisor replay, `evidence.json`, and the partial 20-pair 64 MiB rerun (`extended-v2/resident64-short/benchmark.json`) |
+| `cp4-current-20261210/` | CP4 payback rule, light profile | 25-pair report (`payback-20261211/light-80s/benchmark.json`) |
+| `cp4-long-20261221/` | CP4 payback rule, 64 MiB at 8,000 ticks | Passing 25-pair report and the failed first attempt |
+| `cp4-dispatch-20261223/` | CP4 native ten-job dispatch | Passing ten-round report |
 | `v2-stabilization-20261207/` | V2 stabilization at `f45aec4` | Non-root suite, service lab, Terraform/Checkov and dispatch summary |
 | `v2-s16-20261207/` | S16 regression run | Summary |

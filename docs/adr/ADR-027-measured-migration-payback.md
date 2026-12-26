@@ -20,9 +20,13 @@ production never runs.
 1. **Measured cutover.** `MigrationHistory.cutover_estimate(size)` predicts the time
    a job makes no progress: the P95 once 20 samples exist, and the median x 1.5
    before that, because with few samples the P95 is just the slowest one and a
-   single outlier would refuse every later migration (seen on the 64 MiB lab run). It is measured over successful arbitrage
-   migrations in the same checkpoint-size band (≤16 MiB, ≤128 MiB, ≤1 GiB,
-   larger), and counts every step except prechecking and provisioning. Once
+   single outlier would refuse every later migration (seen on the 64 MiB lab
+   run). It is measured over successful arbitrage migrations in the same
+   checkpoint-size band (≤16 MiB, ≤128 MiB, ≤1 GiB, larger), as wall-clock
+   time from the start of the first step to the end of the last, leaving out
+   prechecking and provisioning. Overlapping steps (the O8 prestage runs
+   alongside persisting) count once, and waits between steps count too.
+   Records without step start and end times fall back to summed durations. Once
    five samples exist, it replaces the per-step guesses in the cost model
    (`evaluate_candidate(cutover_seconds=…)`). It is recorded in the
    candidate's `input_evidence`, with `cutover_basis`.
@@ -53,11 +57,18 @@ production never runs.
    - Remaining runtime uses the mean pace over the window instead of the
      last interval. The lower bound uses three-interval spans instead of the
      single fastest interval (see ADR-025).
-   - Target pools are priced one standard deviation of recent prices high
-     (`watcher.target_pool_price`), so a gap that is only price noise does not
-     justify a move. The source keeps its current price.
-   - Migration history is reloaded from the history table at startup, so
-     measured cutover, restore slowdown and failure rate survive a restart.
+   - Target pools are priced one standard deviation of their own recent
+     prices high (`watcher.target_pool_price`), tracked per region, instance
+     type and zone, so a gap that is only price noise does not justify a move.
+     A pool with an unknown zone takes its noisiest zone. The source keeps its
+     current price.
+   - Migration history from the last 30 days, at most 2,000 records, is
+     reloaded from the history table at startup, so measured cutover, restore
+     slowdown and failure rate survive a restart. Unreadable records are
+     skipped.
+   - A job interrupted before it saves any progress validates as zero
+     progress on both sides, but only when the progress file is confirmed
+     absent, not when reading it fails.
      A failed migration already costs its full overhead with no savings
      (ADR-026), so it needs no extra term.
 

@@ -55,7 +55,7 @@ time-bounded teardown independently.
 
 | Test | Required result and evidence |
 |---|---|
-| Deployment and access | Terraform apply from reviewed plan; default `create_demo_worker=false` works without an SSH CIDR; restrictive IAM roles, KMS policies and SSH host-key verification pass; wrong account/role/key/host key fails closed |
+| Deployment and access | Terraform apply from reviewed plan; restrictive IAM roles, KMS policies and SSH host-key verification pass; wrong account/role/key/host key fails closed |
 | Runtime and pool canaries | Actual AMI matches the manifest, kernel/Python/CRIU and approved scripts; canary uses the target subnet/profile/type; encrypted S3 put/get/delete-version succeeds; expired evidence blocks a new allocation; capacity score is treated as uncertain evidence, never a guarantee |
 | Basic lifecycle | Real `spotctl run`, live progress, completion, stdout hash verification, failure receipt and cancellation; rejected script/GPU/storage contracts create no worker; short jobs cannot get stuck waiting for a heartbeat |
 | Arbitrage | A deliberately profitable scenario selects the canonical pool, includes target risk and all phase overhead, migrates successfully, produces equivalent output, records the chosen economics and retires the source |
@@ -98,7 +98,7 @@ Run from the repository root with the project environment:
 ```text
 python -m pytest -q --disable-warnings --tb=short
 python scripts/run_local_lab.py --mode services --output lab-results/services-release
-terraform -chdir=infra/aws fmt -check dynamodb.tf iam.tf main.tf networking.tf outputs.tf
+terraform -chdir=infra/aws fmt -check dynamodb.tf iam.tf main.tf outputs.tf
 terraform -chdir=infra/aws validate -no-color
 ```
 

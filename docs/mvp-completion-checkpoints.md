@@ -1,6 +1,6 @@
 # MVP completion score and checkpoints
 
-Progress score assessed 2026-12-01. CP4 evidence updated 2026-12-07. The scope
+Progress score assessed 2026-12-01. CP4 evidence updated 2026-12-22. The scope
 is the bounded, operator-managed CPU batch MVP in
 [the delivery roadmap](mvp-and-product-roadmap.md). This is an engineering
 estimate of acceptance completion, not a line-of-code or elapsed-effort measure.
@@ -327,6 +327,65 @@ observations and honors the existing cooldown. These are documented historical
 priors and synthetic sensitivity cases. Calibration against interruption
 outcomes and verification of the deployed pool inventory belong to CP6.
 [Offline replay and provenance](acceptance/evidence/cp4-s16/advisor-offline-replay.json)
+
+### CP4 native ten-job dispatch, 2026-12-23
+
+**Passed.** Ten rounds each ran ten real worker jobs in the QEMU guest (kernel
+`5.15.0-203-generic`) and interrupted two of them at once. The 20 dispatch
+samples took 0.30-0.49 s: P95 **0.46 s** (limit 5 s), max **0.49 s** (limit
+10 s). All 20 interrupted jobs finished on the target with matching output, and
+the other 80 jobs completed. The code was the uncommitted V2 working tree on
+top of `8ba2b5e`. SQS and DynamoDB were loopback Moto; no AWS was used.
+[Dispatch report](acceptance/evidence/cp4-dispatch-20261223/native-dispatch/ten-rounds/dispatch.json)
+
+### CP4 payback matrix, 2026-12-11 and 2026-12-21
+
+**The payback criterion passes for the light and 64 MiB profiles. CP4 stays
+open and the estimate stays at 80%.** The CPU-heavy profile has not been rerun
+under the payback rule, and the 24-hour soak is still to do. The native ten-job
+dispatch passed on 2026-12-23 (above).
+
+Both runs used the same Ubuntu QEMU guest on kernel `5.15.0-203-generic` with
+CRIU 4.2, the hardened worker profile, loopback Moto and the tar checkpoint
+fetch. Each pair's cost is predicted only from earlier pairs (ADR-027): the
+median x 1.5 below 20 pairs, the P95 from 20 on. The first five pairs are
+warm-up and are not judged.
+
+| Profile | Ticks | Pairs | Approved / refused | Paid back | Work left at migration | Added seconds, min / median / max | Worst cost vs work left | Completion overhead, median / P95 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Light | 3,000 | 25 | 20 / 0 | 20 of 20 | 79–87 s | −0.5 / 6.1 / 8.6 | 10.6% | 7.5% / 9.8% |
+| 64 MiB retained resident state | 8,000 | 25 | 20 / 0 | 20 of 20 | 215–270 s | −17.1 / 14.5 / 32.0 | 11.6% | 6.5% / 11.5% |
+
+The light run was recorded on 11 December, before the small-sample rule
+replaced the P95 of five pairs. Judged again with the current rule from the
+same pairs, it still approves and pays back 20 of 20.
+[Light report](acceptance/evidence/cp4-current-20261210/payback-20261211/light-80s/benchmark.json)
+[64 MiB report](acceptance/evidence/cp4-long-20261221/long-64mib/resident64-240s/benchmark.json)
+
+The 64 MiB profile only passed as a longer job. Its migration costs roughly
+the same 13–23 s as before, but a 120 s job leaves about 113–125 s of work, so
+that cost was 12–19% of it. Two 120 s runs did not finish:
+
+- On 11 December, unattended package upgrades replaced `/usr/bin/python3.10`
+  during pair 18, and CRIU refused to restore a process that maps a changed
+  file. The benchmark now refuses to start while automatic updates are on.
+- The rerun stopped at pair 6 when its no-migration run ran slowly and hit the
+  lab timeout. The process was waiting on disk commits, so the lab host's
+  disk, not CRIU, is the main source of run-to-run variation. Both runs now
+  get the same timeout.
+
+The first 8,000-tick attempt failed on pair 1, before any pair was judged.
+The lab froze the job about one second after launch, before it had saved any
+progress, so post-restore validation had nothing to compare. The lab now
+waits for the first saved progress. The controller now treats a progress file
+that is confirmed absent on both sides as zero progress, so an emergency move
+of a job that has just started can still validate.
+[Failed attempt](acceptance/evidence/cp4-long-20261221/long-64mib-lab-race-20261221/resident64-240s/benchmark.json)
+
+The benchmark can resume a stopped run (`--resume`, driven by
+`scripts/cp4_sitting.sh`). It redoes only a pair that was cut off, ends the
+run on a pair that failed, and refuses to mix code, kernel or CRIU builds.
+The 64 MiB run finished in one sitting.
 
 ## Remaining effort and release rule
 

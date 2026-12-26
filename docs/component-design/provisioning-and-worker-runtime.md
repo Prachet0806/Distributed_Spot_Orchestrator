@@ -36,4 +36,4 @@ Protocols #1, #5, #8, #15, #17; contract matrix C01, C05, C07, C15, C19, C20.
 `orchestrator/provisioner.py`, `instance_manager.py`, `worker_bootstrap.py`,
 `worker_execution.py`, `worker_controller.py`; worker code in
 `worker/controller.py`, `workload_launcher.py`, `process_control.py`,
-`job_runner.py`; image/bootstrap in `infra/aws/userdata.sh`.
+`job_runner.py`; image/bootstrap in `orchestrator/worker_bootstrap.py`.
