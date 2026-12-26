@@ -38,12 +38,6 @@ def test_role_reference_fixed():
 def test_required_vars_present():
     for var in (
         "target_region",
-        "ami_id",
-        "instance_type",
-        "ssh_key_name",
-        "ssh_user",
-        "max_spot_price",
-        "my_ip",
         "dynamodb_table_name",
         "kms_key_arn",
         "environment",

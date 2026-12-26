@@ -1,6 +1,6 @@
 # Terraform Infrastructure for Spot Arbitrage Cluster
 
-This directory contains the V2 Terraform configuration for worker networking and compute, DynamoDB control-plane state, checkpoint storage, and Spot notice delivery. Static guards live in `tests/test_infra_tf.py`.
+This directory contains the V2 Terraform configuration for worker IAM roles, DynamoDB control-plane state, checkpoint storage, and Spot notice delivery. Static guards live in `tests/test_infra_tf.py`.
 
 > **Status: never applied.** Do not treat outputs below as provisioned. Live deployment belongs to the final acceptance gate in the [MVP roadmap](../../docs/mvp-and-product-roadmap.md).
 
@@ -9,7 +9,7 @@ This directory contains the V2 Terraform configuration for worker networking and
 1. **AWS CLI configured** with appropriate credentials
 2. **Terraform installed** (>= 1.0)
 3. **EC2 Key Pair** created in every candidate region (one key name shared across regions)
-4. **Your public IP address** (orchestrator SSH ingress, CPR → worker channel)
+4. **A worker security group** in every candidate region that allows SSH (port 22) only from the controller. Terraform does not create it
 
 ## Quick Start (for the final live acceptance gate; see `docs/mvp-and-product-roadmap.md`)
 
@@ -21,9 +21,6 @@ This directory contains the V2 Terraform configuration for worker networking and
 2. **Edit `terraform.tfvars` with your values:**
    ```hcl
    target_region = "us-east-1"
-   ami_id        = "ami-0c7217cdde317cfec"  # Qualified baked worker AMI for this region
-   ssh_key_name  = "my-aws-keypair"
-   my_ip         = "1.2.3.4/32"             # Orchestrator public IP
    environment   = "dev"                    # dev | staging | prod
    # kms_key_arn filled from outputs after first apply
    ```
@@ -48,15 +45,13 @@ This directory contains the V2 Terraform configuration for worker networking and
 
 ## Files
 
-- `main.tf` - S3 checkpoint bucket (hardened) + optional demo spot worker
-- `networking.tf` - Security groups (CPR → worker SSH only)
+- `main.tf` - S3 checkpoint bucket (hardened)
 - `iam.tf` - Worker/instance roles (checkpoint bucket + KMS decrypt scope)
 - `dynamodb.tf` - 11 V2 state tables with point-in-time recovery, including the event ledger for dispatcher deduplication and pending Spot notices
 - `kms.tf` - Separate customer-managed keys for S3 checkpoints and DynamoDB state
 - `access_logs.tf` - Private, TLS-only S3 access log destination with a 90-day current-object lifecycle
 - `variables.tf` - Input variable definitions
 - `outputs.tf` - Output values (see below)
-- `userdata.sh` - Bootstrap script for instances (identity/bootstrap only per ADR-018; fleet code comes from the baked AMI)
 - `terraform.tfvars.example` - Example variables file
 
 ## Variables
@@ -64,12 +59,6 @@ This directory contains the V2 Terraform configuration for worker networking and
 ### Required (guarded by `tests/test_infra_tf.py`)
 
 - `target_region` - AWS region (e.g., "us-east-1")
-- `ami_id` - Baked worker AMI ID matching the region (Ubuntu 22.04, pinned CRIU/kernel, ADR-018). Required when `create_demo_worker` is true
-- `instance_type` - Worker instance type, locked per pool for CRIU portability (default: "t3.micro")
-- `ssh_key_name` - EC2 Key Pair name present in `target_region`
-- `ssh_user` - SSH username (default: "ubuntu")
-- `max_spot_price` - Maximum Spot price USD/hour (default: "0.10")
-- `my_ip` - Orchestrator public IP in CIDR format (e.g., "1.2.3.4/32"). Required when `create_demo_worker` is true
 - `dynamodb_table_name` - Job registry table name (default: "spot_arbitrage_registry")
 - `kms_key_arn` - Checkpoint KMS key ARN; empty until first apply, then back-filled
 - `environment` - dev | staging | prod (default: "prod")
@@ -77,15 +66,11 @@ This directory contains the V2 Terraform configuration for worker networking and
 ### Optional
 
 - `checkpoint_bucket_name` - S3 checkpoint bucket name override (lowercase alphanumeric + hyphens)
-- `create_demo_worker` - Launch the single demo spot worker (default: false; ephemeral workers are provisioned per-migration — keep false unless smoke-testing)
 
 ## Outputs
 
 After `terraform apply`, you'll get (see `outputs.tf`):
 
-- `instance_id`, `instance_public_ip`, `instance_private_ip`, `instance_public_dns` - demo worker (when created)
-- `ssh_command` - Ready-to-use SSH command for the demo worker
-- `security_group_id` - Worker security group (→ `config/runtime.yaml`)
 - `iam_role_arn` - Worker instance role
 - `checkpoint_kms_key_arn` - KMS key ARN (→ `kms_key_arn`)
 - `dynamodb_registry_table` - Registry table name
@@ -113,7 +98,7 @@ verify those controls on the baked image before admitting a job.
 
 ## Security Notes
 
-- Security group only allows SSH from `my_ip` (CPR channel), paired to the CPR security group
+- Your worker security group must allow SSH only from the controller
 - IAM roles scope workers to checkpoint-bucket + KMS-decrypt; verify the deployed policy against the current least-privilege design before use
 - S3 checkpoint bucket: versioning + SSE-KMS (`checkpoint_key`) + incomplete-multipart abort + public-access block
 - DynamoDB state tables use a dedicated customer-managed key. Verify key permissions and point-in-time recovery during live qualification.
@@ -132,13 +117,14 @@ verify those controls on the baked image before admitting a job.
 
 ### "Key pair not found"
 - Create key pair in AWS Console: EC2 → Key Pairs → Create
-- Use the exact name in `ssh_key_name`
-- Key pair must exist in `target_region`
+- Use the exact name in `ssh_key_name` in `config/runtime.yaml`
+- Key pair must exist in every candidate region
 
 ### "Cannot connect via SSH"
-- Check security group allows your IP (`my_ip`)
+- Check that the pool's security group allows the controller's IP
 - Verify instance is running: `aws ec2 describe-instances --instance-ids <id>`
-- Wait for userdata script to complete (check `/tmp/userdata_complete`)
+- Read the boot log: `/var/log/cloud-init-output.log`
+- "Host key verification failed" means the worker's key is not pinned; see [operating the pilot](../../docs/operating-the-pilot.md#worker-ssh-host-keys)
 
 ### "Permission denied (publickey)"
 - Ensure SSH key path is correct
@@ -151,12 +137,13 @@ verify those controls on the baked image before admitting a job.
 
 ## Userdata notes (identity + bootstrap only)
 
-- `userdata.sh` checks the baked control digest, dependencies and CRIU, then
+- `orchestrator/worker_bootstrap.py` generates the boot script. It installs the
+  worker's SSH host key, checks the baked control digest, dependencies and CRIU, then
   establishes the workload security boundary and binds the worker identity
   from IMDSv2. It fails closed if the AMI is missing any requirement. It does
   not install or fetch code during launch.
 
 ## Using baked AMIs
-- You can create an AMI from a prepped instance (code + deps + CRIU installed) and set `ami_id` to that AMI.
-- If launching in multiple regions, copy the AMI to each region and set region-specific `ami_id`.
+- You can create an AMI from a prepped instance (code + deps + CRIU installed) and publish it with `spotctl runtime publish --ami REGION=AMI`.
+- If launching in multiple regions, copy the AMI to each region and publish each region's AMI.
 - Record AMI IDs and the installed control digest in the pool definition.

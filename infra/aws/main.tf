@@ -77,40 +77,6 @@ resource "aws_s3_bucket_public_access_block" "checkpoints" {
   restrict_public_buckets = true
 }
 
-resource "aws_instance" "spot_worker" {
-  count         = var.create_demo_worker ? 1 : 0
-  ami           = var.ami_id
-  instance_type = var.instance_type # Locked for Phase 1 CPU compatibility
-  key_name      = var.ssh_key_name
-
-  vpc_security_group_ids = [aws_security_group.spot_worker_sg[0].id]
-  iam_instance_profile   = aws_iam_instance_profile.worker_profile.name
-
-  # Spot Request
-  instance_market_options {
-    market_type = "spot"
-    spot_options {
-      max_price          = var.max_spot_price
-      spot_instance_type = "one-time"
-    }
-  }
-
-  # The Bootstrap Script
-  user_data = replace(replace(file("${path.module}/userdata.sh"), "__CONTROL_PLANE_REGION__", var.target_region), "\r\n", "\n")
-
-  metadata_options {
-    http_tokens   = "required"
-    http_endpoint = "enabled"
-  }
-
-  tags = {
-    Name        = "Spot-Worker-${var.target_region}"
-    Role        = "Worker"
-    ManagedBy   = "spot-arbitrage-terraform"
-    Environment = var.environment
-  }
-}
-
 output "checkpoint_bucket_name" {
   value = aws_s3_bucket.checkpoints.id
 }
