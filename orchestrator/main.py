@@ -8,7 +8,6 @@ import logging
 import logging.config
 import os
 import re
-import shlex
 import threading
 import time
 from datetime import datetime
@@ -58,6 +57,7 @@ from orchestrator.migration_history import MigrationHistory
 from orchestrator.migration_planner import MigrationPlanner
 from orchestrator.policy_engine import (
     ArbitragePolicyConfig,
+    RecoveryPolicyConfig,
     MigrationRegime,
     PolicyEngine,
 )
@@ -65,7 +65,6 @@ from orchestrator.provisioner import Provisioner
 from orchestrator.rate_limiter import TokenBucketRateLimiter
 from orchestrator.reconciliation_manager import (
     ReconciliationManager,
-    ReconciliationTrigger,
 )
 from orchestrator.recovery_feasibility import (
     RecoveryFeasibilityEngine,
@@ -293,6 +292,7 @@ def _handle_pending_job(
             return
         pending_attempt[job_id] = now
         from orchestrator.admission import validate_script
+        from orchestrator.instance_manager import LaunchFailed
 
         try:
             contract = job["workload_contract"]
@@ -350,6 +350,7 @@ def _handle_pending_job(
         if readiness_guard is not None:
             readiness_guard(f"pool-{target}-{instance_type}")
         if not rate_limiter.acquire(timeout=0):
+            pending_attempt.pop(job_id, None)  # nothing was tried; no backoff
             if log is not None:
                 log.info("Job %s admission rate-limited; retry later", job_id)
             return
@@ -373,6 +374,8 @@ def _handle_pending_job(
             if op_id:
                 observed = provisioner.get_operation_status(op_id)
                 result = observed.get("result")
+                if observed.get("state") == "FAILED":
+                    raise LaunchFailed(observed.get("error") or "initial worker is gone")
                 if observed.get("state") != "SUCCEEDED" or result is None:
                     get_metrics().inc("admission_provision_unresolved_total")
                     if log is not None:
@@ -403,9 +406,12 @@ def _handle_pending_job(
                     return
                 if actuation_guard is not None:
                     actuation_guard()
-                result = provisioner.provision_from_pool(
-                    _def, tags=tags, operation_id=op_id
-                )
+                try:
+                    result = provisioner.provision_from_pool(
+                        _def, tags=tags, operation_id=op_id
+                    )
+                except ValueError as exc:  # rejected before anything was sent
+                    raise LaunchFailed(str(exc)) from exc
             _stage_pending(
                 registry,
                 job_id,
@@ -421,6 +427,7 @@ def _handle_pending_job(
                         for key in ("python_version", "criu_version", "kernel_version")
                     },
                     "admission_status": "provisioned",
+                    "admission_error": None,
                 },
                 log,
             )
@@ -435,15 +442,14 @@ def _handle_pending_job(
                 except Exception:
                     logging.getLogger(__name__).exception("Controller boundary operation failed")
         except Exception as exc:
-            _stage_pending(
-                registry,
-                job_id,
-                {
-                    "admission_status": "provision-failed",
-                    "admission_error": str(exc)[-500:],
-                },
-                log,
-            )
+            failure = {
+                "admission_status": "provision-failed",
+                "admission_error": str(exc)[-500:],
+            }
+            if isinstance(exc, LaunchFailed):
+                # No worker exists, so the next attempt needs a new operation.
+                failure.update(admission_operation_id=None, admission_pool_id=None)
+            _stage_pending(registry, job_id, failure, log)
             if log is not None:
                 log.warning("Job %s admission provisioning failed: %s", job_id, exc)
         finally:
@@ -452,34 +458,15 @@ def _handle_pending_job(
             except Exception:
                 logging.getLogger(__name__).exception("Controller boundary operation failed")
     except Exception as exc:
-        if log is not None:
-            log.debug("Job %s pending handling skipped: %s", job_id, exc)
-
-
-def _spot_flag_detected(host, flag_path, log, transport_for=None):
-    try:
-        if transport_for is not None:
-            result = transport_for(host).run_command(
-                f"test -f {shlex.quote(flag_path)}", timeout=3
-            )
-            return result.get("returncode") == 0
-        from orchestrator.utils import SSHClient
-
-        ssh = SSHClient(host)
-        ssh.connect()
-        result = ssh.run_command(
-            f"test -f {shlex.quote(flag_path)} && echo 1 || echo 0",
-            check=False,
-        )
-        return result.stdout.strip() == "1"
-    except Exception as exc:
-        log.warning("Spot flag check failed for %s: %s", host, exc)
-        return False
-    finally:
-        try:
-            ssh.close()
-        except Exception:
-            logging.getLogger(__name__).exception("Controller boundary operation failed")
+        logging.getLogger(__name__).warning("Job %s is waiting: %s", job_id, exc)
+        reason = str(exc)[-500:]
+        if job.get("admission_error") != reason:
+            try:
+                if actuation_guard is not None:
+                    actuation_guard()
+                _stage_pending(registry, job_id, {"admission_error": reason}, log)
+            except Exception:
+                logging.getLogger(__name__).exception("Job %s wait reason not saved", job_id)
 
 
 def query_checkpoint_durable(checkpoint_store, job_id, log=None) -> bool:
@@ -1140,7 +1127,7 @@ def run_iteration(context):
     ):
 
         def sweep():
-            reconciliation.reconcile(ReconciliationTrigger.PERIODIC_SWEEP)
+            reconciliation.reconcile()
             if context.values.get("maintenance") is not None:
                 context.values["maintenance"].sweep()
 
@@ -1155,8 +1142,20 @@ def run_iteration(context):
     if context.values.get("assigned_job"):
         jobs = [registry.get(context.values["assigned_job"])]
     elif args.multi_job:
+        # Finished jobs only need a retried worker cleanup, and their number
+        # grows forever, so they are read on the slow cadence.
+        terminal_due = now - context.values.get("last_terminal_poll", 0) >= reconcile_interval
         for st in include_states:
+            if st in {"COMPLETED", "FAILED"}:
+                if terminal_due:
+                    jobs.extend(
+                        j for j in registry.list_by_state(st)
+                        if j.get("instance_id") and not j.get("worker_cleanup_complete")
+                    )
+                continue
             jobs.extend(registry.list_by_state(st))
+        if terminal_due:
+            context.values["last_terminal_poll"] = now
     else:
         jobs = [registry.get(args.job_id)]
 
@@ -1184,8 +1183,12 @@ def run_iteration(context):
             )
             work.append((item, notice_doc, interruption))
         # O7: interrupted jobs go first, earliest provider deadline first, so a
-        # pool-wide reclaim takes emergency slots in deadline order.
-        work.sort(key=lambda w: (w[2] is None, _event_deadline(w[2])))
+        # pool-wide reclaim takes emergency slots in deadline order. The rest go
+        # longest-waiting first, or jobs beyond the lane width would never run.
+        started = dispatcher.last_started({item["job_id"] for item, _, _ in work})
+        work.sort(key=lambda w: (
+            w[2] is None, _event_deadline(w[2]), started.get(w[0]["job_id"], 0)
+        ))
         for item, notice_doc, interruption in work:
             job_id = item["job_id"]
             values = {
@@ -1303,7 +1306,7 @@ def _run_job_iteration(context, job, prices, now, price_sample):
                 compatibility_engine=compatibility_engine,
                 placement_engine=placement_engine,
                 provisioner=admission_provisioner,
-                rate_limiter=rate_limiter,
+                rate_limiter=context.values.get("admission_rate_limiter", rate_limiter),
                 registry=registry,
                 transport_for=_transport_for,
                 readiness_guard=context.values.get("initial_readiness_guard"),
@@ -1551,9 +1554,10 @@ def _run_job_iteration(context, job, prices, now, price_sample):
                         ],
                         cost_analysis=_ca_by_pool.get(r),
                         risk_analysis={
-                            "interruption_probability": prices[
-                                candidate_pools[r].region
-                            ].get("interruption_probability", UNKNOWN_INTERRUPTION_RISK)
+                            "interruption_probability": _type_entry(
+                                prices[candidate_pools[r].region],
+                                definitions[r].get("instance_type"),
+                            ).get("interruption_probability", UNKNOWN_INTERRUPTION_RISK)
                         },
                         topology={},
                         capacity_confidence=float(
@@ -1753,7 +1757,6 @@ def _decide_migration(
             [compat_assessments[r] for r in emergency_pools],
             [ready_assessments[r] for r in emergency_pools],
             recovery_feasibility=feasibility,
-            recovery_cost=None,
             checkpoint_durable=_checkpoint_durable,
             job_context={"workload_type": workload_type},
             risk_context={"interruption_probability": interruption_risk},
@@ -1947,6 +1950,8 @@ def _execute_migration_decision(
                     op.result,
                     op.error,
                     duration,
+                    started_at=op.started_at,
+                    completed_at=op.completed_at,
                 )
 
             if execution_state.current_state.value == "SUCCESS":
@@ -2047,7 +2052,7 @@ def _execute_migration_decision(
             job_id,
         )
 
-def main():
+def _parse_args():
     parser = argparse.ArgumentParser(
         description="V2 Orchestrator: Observe -> Estimate -> Compatibility -> Feasibility -> Economics -> Policy -> Plan -> Execute"
     )
@@ -2136,12 +2141,13 @@ def main():
         "--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"]
     )
     args = parser.parse_args()
+    if not args.multi_job and not (args.job_id and args.current_region):
+        raise SystemExit("Single-job mode requires --job-id and --current-region")
+    return args
 
-    logging.getLogger().setLevel(args.log_level)
-    load_logging_config()
-    log = logging.getLogger("orchestrator.main")
-    cfg = load_runtime_config()
 
+def _build_services(args, cfg, log):
+    """Construct and wire every service. Starts nothing and moves no job."""
     regions = []
     if args.regions:
         regions = [r.strip() for r in args.regions.split(",") if r.strip()]
@@ -2194,6 +2200,8 @@ def main():
         _sj = _base.get("short_job", {})
         _rw = _base.get("remaining_work", {})
         _cm = _base.get("cost_model", {})
+        _rec = _base.get("recovery", {})
+        _exe = _base.get("execution", {})
         evaluator = CostRiskEvaluator(
             transfer_bytes_per_second=float(_cm.get("assumed_transfer_bytes_per_second", 62_500_000)),
             interruption_loss_seconds=float(_cm.get("interruption_loss_seconds", 1800)),
@@ -2229,14 +2237,21 @@ def main():
                 min_remaining_work_confidence=float(_rw.get("min_confidence", 0.5)),
                 max_remaining_work_age_seconds=float(_rw.get("max_age_seconds", 300)),
                 policy_version="v3",
-            )
+            ),
+            recovery_config=RecoveryPolicyConfig(
+                allow_cold_restart=bool(_rec.get("allow_cold_restart", False))
+            ),
         )
         log.info("Loaded V2 baseline policy config (ADR-006..008)")
     except SystemExit:
         raise
     except Exception as exc:
         raise SystemExit(f"V2 baseline load failed: {exc}") from exc
-    planner = MigrationPlanner()
+    _ttl = _exe.get("plan_ttl", {})
+    planner = MigrationPlanner(
+        arbitrage_ttl_seconds=float(_ttl.get("arbitrage_seconds", 600)),
+        proactive_ttl_seconds=float(_ttl.get("proactive_seconds", 600)),
+    )
 
     # Sprint 2 (Track C2): shared worker transports + validation context
     # bus. L1/L2 probes resolve per-migration context published by the
@@ -2346,6 +2361,7 @@ def main():
         operation_store=operation_store,
         regions=regions,
         lease_region=cfg["dynamodb_region"],
+        known_hosts_path=cfg.get("ssh_known_hosts_path"),
     )
     checkpoint_mgr = CheckpointManager(
         storage=checkpoint_storage, checkpoint_store=checkpoint_store
@@ -2424,13 +2440,6 @@ def main():
 
         s3 = checkpoint_storage
         transfer = TransferManager(storage=s3)
-
-        def _pid_resolver(plan):
-            try:
-                job = registry.get(plan.job_id)
-            except Exception:
-                job = {}
-            return job.get("public_ip"), job.get("pid")
 
         _dump_status = make_dump_status_provider_for(_transport_for, operation_store)
         _persist_status = make_persist_status_provider_for(
@@ -2544,9 +2553,13 @@ def main():
                 host = contexts[-1].get("target_host") if contexts else None
             if not host:
                 return None
-            report = WorkerTelemetryReader(_transport_for(host)).read_progress()
+            reader = WorkerTelemetryReader(_transport_for(host))
+            report = reader.read_progress()
             if not report:
-                return None
+                # A job frozen before its first saved tick has zero progress on
+                # both sides (the target stays stopped until activation), so an
+                # emergency move of a just-started job can still validate.
+                return {"progress_delta": 0.0} if reader.progress_file_absent() else None
             raw = report.get("raw", {})
             progress = report.get("progress")
             if progress is None:
@@ -2620,6 +2633,13 @@ def main():
             checkpoint_data_path=CheckpointDataPath(
                 _transport_for, s3, checkpoint_store
             ),
+            retry_baseline={"retry": _base.get("retry", {})},
+            step_timeout_seconds=float(
+                _exe.get("coordinator_operation_timeout_seconds", 300)
+            ),
+            unknown_resolution_budget_seconds=float(
+                _exe.get("unknown_resolution_timeout_seconds", 30)
+            ),
             pool_reservations=PoolReservations(dynamodb_resource=dynamodb_resource),
             target_containment_probe=_target_contained,
             source_instance_state=infrastructure_monitor.get_instance_state,
@@ -2634,24 +2654,25 @@ def main():
 
     infrastructure_monitor = InfrastructureMonitor(registry, provisioner._client)
 
-    def _request_reconciliation(request):
+    def _request_reconciliation(finding):
+        if finding.mismatch_type.value != "SOURCE_MISSING":
+            return  # logged for the operator; nothing safe to do automatically
         _cpr_lease.assert_fresh()
-        job = registry.get(request.job_id)
-        if request.action_type == "SOURCE_MISSING" and job["state"] == "RUNNING":
+        job = registry.get(finding.job_id)
+        if job["state"] == "RUNNING":
             registry.transition(
                 job["job_id"],
                 "RECOVERY_REQUIRED",
                 expected_version=job["version"],
                 expected_epoch=job["execution_epoch"],
-                recovery_reason=request.parameters,
+                recovery_reason=finding.details,
             )
 
     reconciliation = ReconciliationManager(
         registry=registry,
         infrastructure_monitor=infrastructure_monitor,
-        cleanup_executor=cleanup,
         plan_store=plan_store,
-        checkpoint_store=checkpoint_store,
+        provisioner=provisioner,
         remediation_callback=_request_reconciliation,
     )
     event_dispatcher.set_reconciliation_manager(reconciliation)
@@ -2661,7 +2682,6 @@ def main():
     # successors with a verified pre-fence frontier can resume in the job loop.
     import socket as _socket
 
-    from orchestrator import bootstrap as _bootstrap_mod
     from orchestrator.control_plane_lease import (
         ControlPlaneLease,
         LeaseStore,
@@ -2672,117 +2692,7 @@ def main():
     _cpr_lease = ControlPlaneLease(
         _lease_store, owner=f"cpr-{_socket.gethostname()}-{os.getpid()}"
     )
-    _coordinator = _wired_coordinator()
-
-    def _resolve_operation_status(op_id):
-        try:
-            operation = operation_store.get(op_id)
-            step = operation["request"]["step_name"]
-            if operation["state"] in {"SUCCEEDED", "FAILED"}:
-                return operation["state"]
-            if step in {"checkpointing", "persisting", "restoring"}:
-                report = _coordinator.checkpoint_manager.get_operation_status(op_id)
-            elif step == "provisioning":
-                report = _coordinator.provisioner.get_operation_status(op_id)
-            elif step == "transferring":
-                plan = plan_store.get_plan(operation["request"]["plan_id"])
-                context = plan.get("execution_context") or {}
-                report = _coordinator.checkpoint_data_path.get_operation_status(
-                    op_id,
-                    checkpoint_id=context.get("checkpoint_id"),
-                    host=context.get("target_host"),
-                )
-            else:
-                return "UNKNOWN"
-            return MigrationCoordinator._probe_outcome(report)[0]
-        except Exception as exc:
-            log.warning("operation status unresolved for %s: %s", op_id, exc)
-            return "UNKNOWN"
-
-    _boot_report = (
-        _bootstrap_mod.bootstrap_recovery(
-            lease=_cpr_lease,
-            plan_store=plan_store,
-            active_refs=_bootstrap_mod.collect_active_refs(registry),
-            resolve_operation=_resolve_operation_status,
-        )
-        if args.migrate
-        else {
-            "halted": False,
-            "abandoned": [],
-            "unknown_unresolved": [],
-            "resumed": [],
-            "orphans": [],
-        }
-    )
-    if _boot_report["halted"]:
-        log.error(
-            "Bootstrap halted (%s); refusing to actuate", _boot_report["halt_reason"]
-        )
-        raise SystemExit(1)
-    spot_notice_queues = None
-    if args.migrate:
-        from boto3 import Session
-
-        spot_notice_queues = SpotNoticeQueues.from_environment(Session(), event_ledger)
-        _cpr_lease.start()
-    for _ab in _boot_report["abandoned"]:
-        log.warning(
-            "Bootstrap abandoned plan %s (%s); routing job %s to recovery",
-            _ab.get("plan_id"),
-            _ab.get("reason"),
-            _ab.get("job_id"),
-        )
-        if _ab.get("job_id"):
-            try:
-                registry.transition(_ab["job_id"], "RECOVERY_REQUIRED")
-            except Exception as exc:
-                log.warning(
-                    "Abandoned-plan job routing failed for %s: %s",
-                    _ab.get("job_id"),
-                    exc,
-                )
-    for _uu in _bootstrap_mod.fence_adjacent_unresolved(_boot_report):
-        log.warning(
-            "Bootstrap unresolved %s op %s; gating on reconciliation",
-            _uu.get("step_type"),
-            _uu.get("operation_id"),
-        )
-        try:
-            reconciliation.report_event(
-                {
-                    "event_type": "FENCE_UNCONFIRMED",
-                    "job_id": _uu.get("job_id", ""),
-                    "migration_id": _uu.get("migration_id"),
-                    "execution_epoch": 0,
-                    **{
-                        k: v
-                        for k, v in _uu.items()
-                        if k not in ("event_type", "job_id", "migration_id")
-                    },
-                }
-            )
-        except Exception as exc:
-            log.warning("Fence-uncertainty finding filing failed: %s", exc)
-    # Unproved frontiers stay in reconciliation. Resume independently
-    # verifies receipt and context agreement before issuing a command.
-    s16_restart_plans = _select_s16_restart_plans(_boot_report, plan_store, log)
-    quarantine_restart_frontiers(_boot_report, plan_store, registry, log)
-    if _boot_report["orphans"]:
-        log.warning(
-            "Bootstrap orphans (%d) feed the periodic sweep: %s",
-            len(_boot_report["orphans"]),
-            _boot_report["orphans"],
-        )
-
-    if not args.multi_job:
-        if not args.job_id or not args.current_region:
-            raise SystemExit("Single-job mode requires --job-id and --current-region")
-    else:
-        if cfg.get("registry_backend") != "dynamo":
-            raise SystemExit("Multi-job mode requires DynamoDB backend")
-
-    last_migration_ts = {}
+    last_migration_ts = history.last_success_times()
     # Sprint 3 (section 25/S15): bounded successor attempts per migration attempt
     # (same migration_id, fresh evidence each link; durable chain-walk
     # budget deferred to Plan Store wiring, Track B1).
@@ -2820,21 +2730,6 @@ def main():
     _pending_attempt: dict[str, float] = {}
     _tele_attempt: dict[str, float] = {}
 
-    from orchestrator.health import ControllerHealth
-
-    health = ControllerHealth(_cpr_lease.assert_fresh if args.migrate else None)
-    health_server = start_health_server(
-        port=args.health_port, readiness_provider=health.report
-    )
-    log.info(
-        "Starting V2 orchestrator loop | multi_job=%s job=%s interval=%ss migrate=%s health_port=%s",
-        args.multi_job,
-        args.job_id,
-        args.interval,
-        args.migrate,
-        args.health_port,
-    )
-
     include_states = (
         [s.strip() for s in args.states.split(",") if s.strip()]
         if args.states
@@ -2869,6 +2764,11 @@ def main():
         cleanup,
         recovery_controller.reservations,
         _cpr_lease.assert_fresh,
+        retention={
+            "keep_n": int(_rec.get("checkpoint_retention_count", 3)),
+            "max_age_seconds": float(_rec.get("max_recovery_age_seconds", 86400)),
+            "grace_seconds": float(_rec.get("checkpoint_gc_grace_seconds", 21600)),
+        },
     )
     from orchestrator.job_lifecycle import JobLifecycle, ResultPublisher
     from orchestrator.pool_facts import InstanceCatalog
@@ -2904,9 +2804,15 @@ def main():
             "resource_provider": InstanceCatalog(provisioner._client),
             "readiness_evidence_provider": live_readiness,
             "initial_readiness_guard": live_readiness.require_ready,
-            "s16_restart_plans": s16_restart_plans,
+            "s16_restart_plans": {},
             "dispatcher": dispatcher,
             "background_maintenance": background_maintenance,
+            # New jobs must not wait out the gap kept between migrations.
+            "admission_rate_limiter": TokenBucketRateLimiter(
+                max_per_hour=120,
+                max_concurrent=_lane,
+                min_interval_seconds=0,
+            ),
             "emergency_rate_limiter": TokenBucketRateLimiter(
                 max_per_hour=120,
                 max_concurrent=_lane,
@@ -2953,10 +2859,149 @@ def main():
             "reconciliation": reconciliation,
             "registry": registry,
             "watcher": watcher,
+            "event_ledger": event_ledger,
+            "infrastructure_monitor": infrastructure_monitor,
+            "operation_store": operation_store,
+            "transports": _transports,
         }
     )
+    return context
+
+
+def _recover_at_startup(context):
+    """Take the lease, then settle what a previous controller left in flight."""
+    from boto3 import Session
+
+    from orchestrator import bootstrap as _bootstrap_mod
+
+    values = context.values
+    log, registry = values["log"], values["registry"]
+    plan_store, operation_store = values["plan_store"], values["operation_store"]
+    reconciliation = values["reconciliation"]
+    _cpr_lease = values["_cpr_lease"]
+    try:
+        values["admission_provisioner"].pin_running_workers()
+    except Exception as exc:  # known workers stay reachable without it
+        log.warning("Worker host keys were not refreshed: %s", exc)
+    _coordinator = values["_wired_coordinator"]()
+
+    def _resolve_operation_status(op_id):
+        try:
+            operation = operation_store.get(op_id)
+            step = operation["request"]["step_name"]
+            if operation["state"] in {"SUCCEEDED", "FAILED"}:
+                return operation["state"]
+            if step in {"checkpointing", "persisting", "restoring"}:
+                report = _coordinator.checkpoint_manager.get_operation_status(op_id)
+            elif step == "provisioning":
+                report = _coordinator.provisioner.get_operation_status(op_id)
+            elif step == "transferring":
+                plan = plan_store.get_plan(operation["request"]["plan_id"])
+                context = plan.get("execution_context") or {}
+                report = _coordinator.checkpoint_data_path.get_operation_status(
+                    op_id,
+                    checkpoint_id=context.get("checkpoint_id"),
+                    host=context.get("target_host"),
+                )
+            else:
+                return "UNKNOWN"
+            return MigrationCoordinator._probe_outcome(report)[0]
+        except Exception as exc:
+            log.warning("operation status unresolved for %s: %s", op_id, exc)
+            return "UNKNOWN"
+
+    _boot_report = _bootstrap_mod.bootstrap_recovery(
+        lease=_cpr_lease,
+        plan_store=plan_store,
+        active_refs=_bootstrap_mod.collect_active_refs(registry),
+        resolve_operation=_resolve_operation_status,
+    )
+    if _boot_report["halted"]:
+        log.error(
+            "Bootstrap halted (%s); refusing to actuate", _boot_report["halt_reason"]
+        )
+        raise SystemExit(1)
+    values["spot_notice_queues"] = SpotNoticeQueues.from_environment(
+        Session(), values["event_ledger"]
+    )
+    _cpr_lease.start()
+    for _ab in _boot_report["abandoned"]:
+        log.warning(
+            "Bootstrap abandoned plan %s (%s); routing job %s to recovery",
+            _ab.get("plan_id"),
+            _ab.get("reason"),
+            _ab.get("job_id"),
+        )
+        if _ab.get("job_id"):
+            try:
+                registry.transition(_ab["job_id"], "RECOVERY_REQUIRED")
+            except Exception as exc:
+                log.warning(
+                    "Abandoned-plan job routing failed for %s: %s",
+                    _ab.get("job_id"),
+                    exc,
+                )
+    for _uu in _bootstrap_mod.fence_adjacent_unresolved(_boot_report):
+        log.warning(
+            "Bootstrap unresolved %s op %s; gating on reconciliation",
+            _uu.get("step_type"),
+            _uu.get("operation_id"),
+        )
+        try:
+            reconciliation.report_event(
+                {
+                    "event_type": "FENCE_UNCONFIRMED",
+                    "job_id": _uu.get("job_id", ""),
+                    "migration_id": _uu.get("migration_id"),
+                    "execution_epoch": 0,
+                    **{
+                        k: v
+                        for k, v in _uu.items()
+                        if k not in ("event_type", "job_id", "migration_id")
+                    },
+                }
+            )
+        except Exception as exc:
+            log.warning("Fence-uncertainty finding filing failed: %s", exc)
+    # Unproved frontiers stay in reconciliation. Resume independently
+    # verifies receipt and context agreement before issuing a command.
+    values["s16_restart_plans"] = _select_s16_restart_plans(_boot_report, plan_store, log)
+    quarantine_restart_frontiers(_boot_report, plan_store, registry, log)
+    if _boot_report["orphans"]:
+        log.warning(
+            "Bootstrap orphans (%d) feed the periodic sweep: %s",
+            len(_boot_report["orphans"]),
+            _boot_report["orphans"],
+        )
+
+
+def _run_loop(context):
+    """Serve health and run iterations until the lease is lost or we are stopped."""
+    from orchestrator.health import ControllerHealth
+
+    values = context.values
+    args, log, registry = values["args"], values["log"], values["registry"]
+    _cpr_lease = values["_cpr_lease"]
+    live_readiness = values["readiness_evidence_provider"]
+    dispatcher = values["dispatcher"]
+    background_maintenance = values["background_maintenance"]
+    infrastructure_monitor = values["infrastructure_monitor"]
+    maintenance = values["maintenance"]
+    reconciliation = values["reconciliation"]
+    spot_notice_queues = values.get("spot_notice_queues")
+    health = ControllerHealth(_cpr_lease.assert_fresh if args.migrate else None)
+    health_server = start_health_server(
+        port=args.health_port, readiness_provider=health.report
+    )
+    log.info(
+        "Starting V2 orchestrator loop | multi_job=%s job=%s interval=%ss migrate=%s health_port=%s",
+        args.multi_job,
+        args.job_id,
+        args.interval,
+        args.migrate,
+        args.health_port,
+    )
     if args.migrate:
-        context.values["spot_notice_queues"] = spot_notice_queues
         spot_notice_queues.start()
         live_readiness.start()
     try:
@@ -2968,15 +3013,8 @@ def main():
                     state: len(registry.list_by_state(state))
                     for state in ("RECOVERY_REQUIRED", "RECONCILIATION_REQUIRED")
                 }
-                backlog["worker_cleanup"] = sum(
-                    not j.get("worker_cleanup_complete") and bool(j.get("instance_id"))
-                    for state in ("COMPLETED", "FAILED")
-                    for j in registry.list_by_state(state)
-                )
-                backlog["migration_cleanup"] = sum(
-                    bool(p.get("execution_context", {}).get("cleanup_deferred"))
-                    for p in plan_store._docs.all()
-                )
+                backlog.update(maintenance.backlog)
+                backlog.update(reconciliation.backlog)
                 backlog["infrastructure_probe"] = int(
                     infrastructure_monitor.error is not None
                 )
@@ -3005,8 +3043,19 @@ def main():
             _cpr_lease.release()
         health_server.shutdown()
         health_server.server_close()
-        for transport in _transports.values():
+        for transport in values["transports"].values():
             transport.close()
+
+
+def main():
+    args = _parse_args()
+    load_logging_config()
+    logging.getLogger().setLevel(args.log_level)
+    log = logging.getLogger("orchestrator.main")
+    context = _build_services(args, load_runtime_config(), log)
+    if args.migrate:
+        _recover_at_startup(context)
+    _run_loop(context)
 
 
 if __name__ == "__main__":

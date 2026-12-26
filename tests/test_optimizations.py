@@ -196,3 +196,23 @@ def test_o3_emergency_adopts_a_durable_standby_checkpoint():
     store.get.return_value = {**doc, "locks": []}  # lock did not land
     coordinator._execution_state.checkpoint_reused = False
     assert coordinator._adopt_standby_checkpoint(plan) is False
+
+
+def test_target_price_noise_is_tracked_per_pool():
+    from orchestrator.watcher import target_pool_price
+
+    watcher = SpotPriceWatcher(["us-east-1"], "m5.large")
+    client = Mock()
+    watcher.clients["us-east-1"] = client
+    for a, b in (("0.05", "0.07"), ("0.05", "0.11")):  # only zone b moves
+        client.describe_spot_price_history.return_value = {"SpotPriceHistory": [
+            {"InstanceType": "m5.large", "AvailabilityZone": "us-east-1a", "SpotPrice": a},
+            {"InstanceType": "m5.large", "AvailabilityZone": "us-east-1b", "SpotPrice": b},
+        ]}
+        entry = watcher._poll_region("us-east-1")
+    assert "zone_volatility" not in entry  # stays inside its type
+    assert target_pool_price(entry, "m5.large", "us-east-1a") == 0.05
+    noise_b = entry["types"]["m5.large"]["zone_volatility"]["us-east-1b"]
+    assert abs(noise_b - 0.0282842712) < 1e-9  # stdev(0.07, 0.11)
+    assert target_pool_price(entry, "m5.large", "us-east-1b") == 0.11 + noise_b
+    assert target_pool_price(entry, "m5.large") == 0.11 + noise_b  # unknown zone: worst

@@ -1,19 +1,15 @@
-from common_time import utc_now
+"""Compares stored job state with real machines and routes what it can act on."""
+
 import logging
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import timedelta
 from enum import Enum
 from typing import Any
 
+from common_time import utc_now
+
 logger = logging.getLogger(__name__)
-
-
-class ReconciliationTrigger(str, Enum):
-    EVENT_DRIVEN = "EVENT_DRIVEN"
-    PERIODIC_SWEEP = "PERIODIC_SWEEP"
-    MANUAL = "MANUAL"
 
 
 class MismatchType(str, Enum):
@@ -22,192 +18,111 @@ class MismatchType(str, Enum):
     SOURCE_STILL_ALIVE_AFTER_FENCE = "SOURCE_STILL_ALIVE_AFTER_FENCE"
     TARGET_MISSING = "TARGET_MISSING"
     SOURCE_MISSING = "SOURCE_MISSING"
-    TARGET_UNOWNED = "TARGET_UNOWNED"
     ORPHAN_INSTANCE = "ORPHAN_INSTANCE"
-    ORPHAN_CHECKPOINT = "ORPHAN_CHECKPOINT"
     REGISTRY_INFRASTRUCTURE_MISMATCH = "REGISTRY_INFRASTRUCTURE_MISMATCH"
     STALE_MIGRATION = "STALE_MIGRATION"
     DANGLING_MIGRATION_REFERENCE = "DANGLING_MIGRATION_REFERENCE"
-    UNKNOWN_OWNERSHIP = "UNKNOWN_OWNERSHIP"
     SPLIT_BRAIN = "SPLIT_BRAIN"
-
-
-class ReconciliationAction(str, Enum):
-    REQUEST_REMEDIATION = "REQUEST_REMEDIATION"
-    ESCALATE = "ESCALATE"
-    AUTO_REMEDIATE = "AUTO_REMEDIATE"
-    NO_ACTION = "NO_ACTION"
-
-
-class FindingStatus(str, Enum):
-    OPEN = "OPEN"
-    ACKNOWLEDGED = "ACKNOWLEDGED"
-    REMEDIATING = "REMEDIATING"
-    RESOLVED = "RESOLVED"
-    ESCALATED = "ESCALATED"
 
 
 # Findings that gate recovery until ownership is re-established.
 OWNERSHIP_GATE_TYPES = frozenset(
     {
         MismatchType.SPLIT_BRAIN,
-        MismatchType.UNKNOWN_OWNERSHIP,
         MismatchType.EPOCH_MISMATCH,
         MismatchType.SOURCE_STILL_ALIVE_AFTER_FENCE,
     }
 )
 
-_STATUS_FLOW = {
-    FindingStatus.OPEN: {FindingStatus.ACKNOWLEDGED, FindingStatus.ESCALATED},
-    FindingStatus.ACKNOWLEDGED: {FindingStatus.REMEDIATING, FindingStatus.ESCALATED},
-    FindingStatus.REMEDIATING: {FindingStatus.RESOLVED, FindingStatus.ESCALATED},
-    FindingStatus.RESOLVED: set(),
-    FindingStatus.ESCALATED: set(),
+# Longer than a launch may take, so a new worker is never called a leak.
+LEAK_GRACE = timedelta(minutes=15)
+
+_EVENT_TYPES = {
+    "SOURCE_TERMINATED_UNCONFIRMED": MismatchType.SOURCE_STILL_ALIVE_AFTER_FENCE,
+    "FENCE_UNCONFIRMED": MismatchType.SOURCE_STILL_ALIVE_AFTER_FENCE,
+    "EPOCH_CONFLICT": MismatchType.EPOCH_MISMATCH,
+    "OWNERSHIP_CONFLICT": MismatchType.SPLIT_BRAIN,
+    "SPLIT_BRAIN": MismatchType.SPLIT_BRAIN,
+    "UNEXPECTED_TERMINATION": MismatchType.SOURCE_MISSING,
+    "TARGET_LOST": MismatchType.TARGET_MISSING,
 }
 
 
 @dataclass
 class ReconciliationFinding:
-    finding_id: str
     job_id: str
     migration_id: str | None
     mismatch_type: MismatchType
-    severity: str
-    details: dict
-    detected_at: datetime
-    trigger: ReconciliationTrigger
-    suggested_action: ReconciliationAction
-    confidence: float
+    details: dict = field(default_factory=dict)
+    severity: str = "MEDIUM"
     execution_epoch: int = 0
-    observed_state: dict = field(default_factory=dict)
-    authoritative_state: dict = field(default_factory=dict)
-    evidence_refs: list = field(default_factory=list)
-    recommended_remediation: dict = field(default_factory=dict)
-    status: FindingStatus = FindingStatus.OPEN
-
-
-@dataclass
-class RemediationRequest:
-    request_id: str
-    finding_id: str
-    job_id: str
-    action_type: str
-    parameters: dict
-    priority: int
-    requested_at: datetime
-    authorized_by: str | None = None
 
 
 class ReconciliationManager:
-    """Detects expected-vs-observed divergence and requests remediation.
+    """Detects expected-vs-observed divergence.
 
-    Reconciliation never executes general remediation itself and never
-    silently mutates authoritative state. Ownership-uncertain findings set
-    the job to RECONCILIATION_REQUIRED, blocking Recovery Policy until
-    ownership is re-established. Only `pre_authorized` bounded cleanups
-    (multipart abort, TEMPORARY delete) route directly to the Cleanup
-    Executor; everything else goes Policy → Planner → Coordinator via
-    `remediation_callback`.
+    Ownership-uncertain findings set the job to RECONCILIATION_REQUIRED, which
+    blocks recovery until an operator resolves it. Every finding also goes to
+    `remediation_callback`, which decides whether it can act; the others are
+    warnings for the operator. Nothing is repaired or deleted here.
     """
 
     def __init__(
         self,
         registry: Any,
         infrastructure_monitor: Any,
-        cleanup_executor: Any,
         remediation_callback: Callable | None = None,
         plan_store: Any = None,
-        checkpoint_store: Any = None,
+        provisioner: Any = None,
     ):
         self.registry = registry
         self.infrastructure_monitor = infrastructure_monitor
-        self.cleanup_executor = cleanup_executor
         self.remediation_callback = remediation_callback
         self.plan_store = plan_store
-        self.checkpoint_store = checkpoint_store
-        self._findings: dict[str, ReconciliationFinding] = {}
+        self.provisioner = provisioner
+        self._unowned: set[str] = set()
+        # Read by health.
+        self.backlog = {"leaked_instances": 0, "leak_check_failures": 0}
+        # One record per problem, so a persisting one never piles up.
+        self._findings: dict[tuple, ReconciliationFinding] = {}
 
     # -- entry points --
-    def reconcile(
-        self, trigger: ReconciliationTrigger = ReconciliationTrigger.PERIODIC_SWEEP
-    ) -> list[ReconciliationFinding]:
-        if isinstance(trigger, str):
-            trigger = ReconciliationTrigger(trigger)
-        findings = []
-        if trigger == ReconciliationTrigger.PERIODIC_SWEEP:
-            findings.extend(self._periodic_sweep())
-        elif trigger == ReconciliationTrigger.EVENT_DRIVEN:
-            findings.extend(self._event_driven_check())
-        else:
-            findings.extend(self._periodic_sweep())
-
+    def reconcile(self) -> list[ReconciliationFinding]:
+        gated = {
+            j["job_id"] for j in self._iter_jobs()
+            if j.get("state") == "RECONCILIATION_REQUIRED"
+        }
+        findings = self._periodic_sweep()
+        # Forget what this sweep no longer sees, except open ownership doubts.
+        # dict() first: refusals are reported from other threads.
+        self._findings = {
+            key: f for key, f in dict(self._findings).items()
+            if f.mismatch_type in OWNERSHIP_GATE_TYPES and f.job_id in gated
+        }
         for finding in findings:
-            self._findings[finding.finding_id] = finding
             self._process_finding(finding)
         return findings
 
     def report_event(self, event: dict) -> list[ReconciliationFinding]:
         """Event-driven path: anomalies, fencing uncertainty, epoch conflicts."""
         etype = str(event.get("event_type", event.get("type", ""))).upper()
-        job_id = event.get("job_id", "")
-        findings = []
-        mapping = {
-            "SOURCE_TERMINATED_UNCONFIRMED": MismatchType.SOURCE_STILL_ALIVE_AFTER_FENCE,
-            "FENCE_UNCONFIRMED": MismatchType.SOURCE_STILL_ALIVE_AFTER_FENCE,
-            "EPOCH_CONFLICT": MismatchType.EPOCH_MISMATCH,
-            "OWNERSHIP_CONFLICT": MismatchType.SPLIT_BRAIN,
-            "SPLIT_BRAIN": MismatchType.SPLIT_BRAIN,
-            "UNEXPECTED_TERMINATION": MismatchType.SOURCE_MISSING,
-            "TARGET_LOST": MismatchType.TARGET_MISSING,
-        }
-        mtype = mapping.get(etype)
-        if mtype is not None and job_id:
-            findings.append(
-                self._new_finding(
-                    job_id=job_id,
-                    migration_id=event.get("migration_id"),
-                    mismatch_type=mtype,
-                    trigger=ReconciliationTrigger.EVENT_DRIVEN,
-                    details=dict(event),
-                    execution_epoch=int(event.get("execution_epoch", 0) or 0),
-                    severity="HIGH",
-                    confidence=0.9,
-                    remediation={
-                        "type": "RECONCILE_OWNERSHIP",
-                        "reason": etype,
-                        "pre_authorized": False,
-                    },
-                )
-            )
-        for finding in findings:
-            self._findings[finding.finding_id] = finding
-            self._process_finding(finding)
-        return findings
+        mtype, job_id = _EVENT_TYPES.get(etype), event.get("job_id", "")
+        if mtype is None or not job_id:
+            return []
+        finding = self._new_finding(
+            job_id=job_id,
+            migration_id=event.get("migration_id"),
+            mismatch_type=mtype,
+            details=dict(event),
+            execution_epoch=int(event.get("execution_epoch", 0) or 0),
+            severity="HIGH",
+            reason=etype,
+        )
+        self._process_finding(finding)
+        return [finding]
 
-    # -- finding lifecycle --
-    def get_finding(self, finding_id: str) -> ReconciliationFinding:
-        return self._findings[finding_id]
-
-    def list_findings(
-        self, status: FindingStatus | None = None
-    ) -> list[ReconciliationFinding]:
-        findings = list(self._findings.values())
-        if status is not None:
-            findings = [f for f in findings if f.status == status]
-        return findings
-
-    def transition_finding(
-        self, finding_id: str, to_status: FindingStatus
-    ) -> ReconciliationFinding:
-        finding = self._findings[finding_id]
-        if isinstance(to_status, str):
-            to_status = FindingStatus(to_status)
-        if to_status not in _STATUS_FLOW[finding.status]:
-            raise RuntimeError(
-                f"Illegal finding transition {finding.status.value}->{to_status.value}"
-            )
-        finding.status = to_status
-        return finding
+    def list_findings(self) -> list[ReconciliationFinding]:
+        return list(self._findings.values())
 
     # -- sweeps --
     def _iter_jobs(self) -> list[dict]:
@@ -242,14 +157,10 @@ class ReconciliationManager:
                 findings.extend(self._check_active_migration(job))
             if job.get("state") == "RUNNING":
                 findings.extend(self._check_running_job(job))
-            if job.get("state") == "RECONCILIATION_REQUIRED":
-                findings.extend(self._check_reconciliation_required(job))
         findings.extend(self._check_orphan_resources())
         findings.extend(self._check_dangling_migrations())
+        findings.extend(self._check_leaked_instances())
         return findings
-
-    def _event_driven_check(self) -> list[ReconciliationFinding]:
-        return []
 
     def _check_active_migration(self, job: dict) -> list[ReconciliationFinding]:
         findings = []
@@ -260,19 +171,13 @@ class ReconciliationManager:
                     job_id=job["job_id"],
                     migration_id=None,
                     mismatch_type=MismatchType.DANGLING_MIGRATION_REFERENCE,
-                    trigger=ReconciliationTrigger.PERIODIC_SWEEP,
                     details={
                         "registry_state": job.get("state"),
                         "active_migration_id": None,
                     },
                     execution_epoch=int(job.get("execution_epoch", 0) or 0),
                     severity="MEDIUM",
-                    confidence=0.9,
-                    remediation={
-                        "type": "CLEAR_DANGLING_MIGRATION",
-                        "reason": "MIGRATING without active reference",
-                        "pre_authorized": False,
-                    },
+                    reason="MIGRATING without active reference",
                 )
             )
             return findings
@@ -292,21 +197,13 @@ class ReconciliationManager:
                     job_id=job["job_id"],
                     migration_id=migration_id,
                     mismatch_type=MismatchType.REGISTRY_INFRASTRUCTURE_MISMATCH,
-                    trigger=ReconciliationTrigger.PERIODIC_SWEEP,
                     details={
                         "infra_state": infra_state,
                         "registry_state": job.get("state"),
                     },
-                    observed_state={"instance": "TERMINATED"},
-                    authoritative_state={"job_state": job.get("state")},
                     execution_epoch=int(job.get("execution_epoch", 0) or 0),
                     severity="HIGH",
-                    confidence=0.9,
-                    remediation={
-                        "type": "RECONCILE_MIGRATION",
-                        "reason": "source terminated mid-migration",
-                        "pre_authorized": False,
-                    },
+                    reason="source terminated mid-migration",
                 )
             )
         return findings
@@ -326,7 +223,6 @@ class ReconciliationManager:
                     job_id=job["job_id"],
                     migration_id=None,
                     mismatch_type=MismatchType.SOURCE_MISSING,
-                    trigger=ReconciliationTrigger.PERIODIC_SWEEP,
                     details={
                         "instance_id": instance_id,
                         "infra_state": infra_state,
@@ -334,26 +230,10 @@ class ReconciliationManager:
                     },
                     execution_epoch=int(job.get("execution_epoch", 0) or 0),
                     severity="HIGH",
-                    confidence=0.95,
-                    remediation={
-                        "type": "RECOVER_FROM_CHECKPOINT",
-                        "reason": "running job lost its instance",
-                        "pre_authorized": False,
-                    },
+                    reason="running job lost its instance",
                 )
             )
         return findings
-
-    def _check_reconciliation_required(self, job: dict) -> list[ReconciliationFinding]:
-        # Re-surface unresolved ownership uncertainty until cleared.
-        open_gates = [
-            f
-            for f in self._findings.values()
-            if f.job_id == job.get("job_id")
-            and f.mismatch_type in OWNERSHIP_GATE_TYPES
-            and f.status not in (FindingStatus.RESOLVED, FindingStatus.ESCALATED)
-        ]
-        return [] if open_gates else []
 
     def _check_orphan_resources(self) -> list[ReconciliationFinding]:
         findings = []
@@ -376,26 +256,85 @@ class ReconciliationManager:
                             job_id=job_id,
                             migration_id=plan.get("migration_id"),
                             mismatch_type=MismatchType.ORPHAN_INSTANCE,
-                            trigger=ReconciliationTrigger.PERIODIC_SWEEP,
                             details={
                                 "plan_id": plan.get("plan_id"),
                                 "target": plan.get("target_pool_id"),
                             },
                             severity="MEDIUM",
-                            confidence=0.7,
-                            remediation={
-                                "type": "TERMINATE_ORPHAN_TARGET",
-                                "reason": "plan active without job ownership",
-                                "pre_authorized": False,
-                            },
+                            reason="plan active without job ownership",
                         )
                     )
         return findings
 
+    def _check_leaked_instances(self) -> list[ReconciliationFinding]:
+        """Report running EC2 workers that no job owns. Nothing is stopped here."""
+        if self.provisioner is None:
+            return []
+        findings, unowned = [], set()
+        instances, failed = self.provisioner.list_managed_instances()
+        failures = len(failed)
+        now = utc_now()
+        for instance in instances:
+            instance_id = instance["InstanceId"]
+            tags = {t["Key"]: t["Value"] for t in instance.get("Tags", [])}
+            if now - instance["LaunchTime"] < LEAK_GRACE:
+                continue
+            try:
+                if self._is_owned(instance_id, tags):
+                    continue
+            except Exception:
+                # Unreadable state is not proof of a leak.
+                logger.exception("Owner of instance %s could not be read", instance_id)
+                failures += 1
+                continue
+            unowned.add(instance_id)
+            # The list is older than the job state, so a worker being retired
+            # right now looks unowned once. Only a second sweep makes it a leak.
+            if instance_id not in self._unowned:
+                continue
+            findings.append(
+                self._new_finding(
+                    job_id=tags.get("job_id", ""),
+                    migration_id=tags.get("migration_id"),
+                    mismatch_type=MismatchType.ORPHAN_INSTANCE,
+                    details={
+                        "instance_id": instance_id,
+                        "region": instance["region"],
+                        "state": instance["State"]["Name"],
+                    },
+                    severity="HIGH",
+                    reason=f"leaked instance {instance_id} in {instance['region']} "
+                    f"({instance.get('InstanceType')}, {instance['State']['Name']}), "
+                    f"launched {instance['LaunchTime']:%Y-%m-%d %H:%M} UTC, has no owner",
+                )
+            )
+        # After a partial check, keep earlier suspects instead of starting over.
+        self._unowned = unowned | self._unowned if failures else unowned
+        self.backlog = {
+            "leaked_instances": len(findings), "leak_check_failures": failures
+        }
+        return findings
+
+    def _is_owned(self, instance_id: str, tags: dict) -> bool:
+        try:
+            job = self.registry.get(tags.get("job_id") or "-")
+        except KeyError:
+            return False
+        state = job["state"]
+        if job.get("active_migration_id") or state in {
+            "MIGRATING", "RECOVERY_REQUIRED", "RECONCILIATION_REQUIRED",
+        }:
+            return True  # source and target both matter until this is settled
+        if state == "PENDING" and tags.get("operation_id") == job.get("admission_operation_id"):
+            return True
+        if state in {"COMPLETED", "FAILED"} and job.get("worker_cleanup_complete"):
+            return False
+        return instance_id in {job.get("instance_id"), job.get("provisioned_instance_id")}
+
     def _check_dangling_migrations(self) -> list[ReconciliationFinding]:
         findings = []
         for job in self._iter_jobs():
-            if job.get("state") not in ("RUNNING", "COMPLETED", "FAILED"):
+            if job.get("state") != "RUNNING":
                 continue
             if job.get("active_migration_id"):
                 findings.append(
@@ -403,75 +342,32 @@ class ReconciliationManager:
                         job_id=job["job_id"],
                         migration_id=job.get("active_migration_id"),
                         mismatch_type=MismatchType.STALE_MIGRATION,
-                        trigger=ReconciliationTrigger.PERIODIC_SWEEP,
                         details={"registry_state": job.get("state")},
                         execution_epoch=int(job.get("execution_epoch", 0) or 0),
                         severity="MEDIUM",
-                        confidence=0.85,
-                        remediation={
-                            "type": "CLEAR_STALE_REFERENCE",
-                            "reason": "terminal/running job holds active migration",
-                            "pre_authorized": False,
-                        },
+                        reason="running job holds active migration",
                     )
                 )
         return findings
 
     # -- processing --
-    def _new_finding(
-        self,
-        job_id: str,
-        migration_id: str | None,
-        mismatch_type: MismatchType,
-        trigger: ReconciliationTrigger,
-        details: dict,
-        severity: str = "MEDIUM",
-        confidence: float = 0.8,
-        execution_epoch: int = 0,
-        observed_state: dict = None,
-        authoritative_state: dict = None,
-        remediation: dict = None,
-    ) -> ReconciliationFinding:
-        return ReconciliationFinding(
-            finding_id=f"REC-{uuid.uuid4().hex[:12]}",
-            job_id=job_id,
-            migration_id=migration_id,
-            mismatch_type=mismatch_type,
-            severity=severity,
-            details=details,
-            detected_at=utc_now(),
-            trigger=trigger,
-            suggested_action=(
-                ReconciliationAction.AUTO_REMEDIATE
-                if (remediation or {}).get("pre_authorized")
-                else ReconciliationAction.REQUEST_REMEDIATION
-            ),
-            confidence=confidence,
-            execution_epoch=execution_epoch,
-            observed_state=observed_state or {},
-            authoritative_state=authoritative_state or {},
-            recommended_remediation=remediation or {},
-        )
+    def _new_finding(self, *, details: dict, reason: str, **fields) -> ReconciliationFinding:
+        return ReconciliationFinding(details={**details, "reason": reason}, **fields)
 
     def _process_finding(self, finding: ReconciliationFinding):
-        logger.warning(
-            f"Reconciliation finding: {finding.mismatch_type.value} for job {finding.job_id}"
+        key = (
+            finding.job_id, finding.migration_id, finding.mismatch_type,
+            finding.details.get("instance_id"),
         )
-        try:
-            self.transition_finding(finding.finding_id, FindingStatus.ACKNOWLEDGED)
-        except Exception:
-            logger.exception("Could not acknowledge finding %s", finding.finding_id)
-            return
-
+        self._findings[key] = finding
+        logger.warning(
+            "Reconciliation finding: %s for job %s (%s)",
+            finding.mismatch_type.value, finding.job_id, finding.details["reason"],
+        )
         if finding.mismatch_type in OWNERSHIP_GATE_TYPES:
             self._set_reconciliation_gate(finding)
-
-        if finding.suggested_action == ReconciliationAction.REQUEST_REMEDIATION:
-            self._request_remediation(finding)
-        elif finding.suggested_action == ReconciliationAction.AUTO_REMEDIATE:
-            self._auto_remediate(finding)
-        elif finding.suggested_action == ReconciliationAction.ESCALATE:
-            self._escalate(finding)
+        if self.remediation_callback:
+            self.remediation_callback(finding)
 
     def _set_reconciliation_gate(self, finding: ReconciliationFinding):
         transition = getattr(self.registry, "transition", None)
@@ -484,82 +380,3 @@ class ReconciliationManager:
             logger.error(
                 "Reconciliation gate transition failed for %s: %s", finding.job_id, exc
             )
-
-    def _request_remediation(self, finding: ReconciliationFinding):
-        try:
-            self.transition_finding(finding.finding_id, FindingStatus.REMEDIATING)
-        except Exception:
-            logger.exception("Could not record remediation for finding %s", finding.finding_id)
-            return
-        request = RemediationRequest(
-            request_id=f"REM-{uuid.uuid4().hex[:12]}",
-            finding_id=finding.finding_id,
-            job_id=finding.job_id,
-            action_type=finding.mismatch_type.value,
-            parameters={**finding.details, **finding.recommended_remediation},
-            priority=1 if finding.severity == "HIGH" else 2,
-            requested_at=utc_now(),
-        )
-        if self.remediation_callback:
-            self.remediation_callback(request)
-
-    def _auto_remediate(self, finding: ReconciliationFinding):
-        """Only pre-authorized bounded cleanups ever run here."""
-        if not finding.recommended_remediation.get("pre_authorized"):
-            self._request_remediation(finding)
-            return
-        try:
-            self.transition_finding(finding.finding_id, FindingStatus.REMEDIATING)
-        except Exception:
-            logger.exception("Automatic cleanup blocked for finding %s", finding.finding_id)
-            return
-        action = finding.recommended_remediation.get("type", "")
-        ok = False
-        try:
-            if self.cleanup_executor is None:
-                ok = False
-            elif action in ("ABORT_MULTIPART", "DELETE_TEMPORARY"):
-                ok = bool(
-                    self.cleanup_executor.cleanup_orphan(
-                        finding.details.get("resource_id"),
-                        finding.details.get("resource_type", "checkpoint"),
-                    )
-                )
-            elif action == "TERMINATE_ORPHAN_TARGET":
-                ok = bool(
-                    self.cleanup_executor.cleanup_orphan(
-                        finding.details.get("target")
-                        or finding.details.get("resource_id"),
-                        "instance",
-                    )
-                )
-            else:
-                self._request_remediation(finding)
-                return
-        except Exception as exc:
-            logger.error("Pre-authorized cleanup failed: %s", exc)
-            ok = False
-        try:
-            self.transition_finding(
-                finding.finding_id,
-                FindingStatus.RESOLVED if ok else FindingStatus.ESCALATED,
-            )
-        except Exception:
-            logger.exception("Cleanup outcome unrecorded for finding %s", finding.finding_id)
-
-    def resolve_finding(self, finding_id: str):
-        finding = self._findings[finding_id]
-        if finding.status == FindingStatus.OPEN:
-            self.transition_finding(finding_id, FindingStatus.ACKNOWLEDGED)
-        if self._findings[finding_id].status == FindingStatus.ACKNOWLEDGED:
-            self.transition_finding(finding_id, FindingStatus.REMEDIATING)
-        self.transition_finding(finding_id, FindingStatus.RESOLVED)
-
-    def _escalate(self, finding: ReconciliationFinding):
-        try:
-            self.transition_finding(finding.finding_id, FindingStatus.ESCALATED)
-        except Exception:
-            logger.exception("Could not record escalation for finding %s", finding.finding_id)
-        logger.error(
-            f"ESCALATION: {finding.mismatch_type.value} for job {finding.job_id} - manual intervention required"
-        )

@@ -10,8 +10,10 @@ handlers:
     level: INFO
     formatter: simple
   file:
-    class: logging.FileHandler
+    class: logging.handlers.RotatingFileHandler
     filename: "orchestrator.log"
+    maxBytes: 20000000
+    backupCount: 5
     level: DEBUG
     formatter: simple
 

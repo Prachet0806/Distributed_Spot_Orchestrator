@@ -326,7 +326,6 @@ def test_engine_emergency_uses_v2_recovery_strategy():
         [_compat()],
         [_ready()],
         recovery_feasibility=_feas(),
-        recovery_cost=None,
         checkpoint_durable=True,
         job_context={},
         risk_context={},

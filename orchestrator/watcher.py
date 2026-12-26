@@ -48,14 +48,17 @@ def pool_price(entry, instance_type, zone="", pick=max):
 
 
 def target_pool_price(entry, instance_type, zone=""):
-    """A target pool's price plus one standard deviation of recent prices, so
-    a gap that is only price noise does not justify a migration.
-    shortcut: volatility is tracked per region for the primary instance type,
-    not per pool; track it per pool if pool types diverge a lot."""
+    """A target pool's price plus one standard deviation of its recent prices,
+    so a gap that is only price noise does not justify a migration. An unknown
+    zone takes the noisiest zone; older entries use the region's figure."""
     price = pool_price(entry, instance_type, zone)
     if price is None:
         return None
-    volatility = entry.get("volatility")
+    types = entry.get("types") if isinstance(entry.get("types"), dict) else {}
+    by_zone = (types.get(instance_type) or {}).get("zone_volatility") or {}
+    volatility = by_zone.get(zone) if zone else max(by_zone.values(), default=None)
+    if volatility is None:
+        volatility = entry.get("volatility")
     ok = isinstance(volatility, (int, float)) and math.isfinite(volatility) and volatility > 0
     return price + (float(volatility) if ok else 0.0)
 
@@ -82,6 +85,7 @@ class SpotPriceWatcher:
         self.types_provider = None
         self.risk_provider = risk_provider
         self.history = {r: [] for r in regions}
+        self.pool_history = {}  # (region, instance type, zone) -> recent prices
 
         # Cache EC2 clients per region - avoids recreation overhead
         logger.info(f"Initializing EC2 clients for {len(regions)} regions")
@@ -89,6 +93,13 @@ class SpotPriceWatcher:
 
         # Thread pool for parallel polling
         self.max_workers = max_workers or min(len(regions), 10)
+
+    def _record_pool_price(self, key, price):
+        """Append one price to a pool's history; its standard deviation so far."""
+        history = self.pool_history.setdefault(key, [])
+        history.append(price)
+        del history[:-MAX_PRICE_HISTORY]
+        return statistics.stdev(history) if len(history) > 1 else 0.0
 
     def poll(self):
         """
@@ -161,6 +172,11 @@ class SpotPriceWatcher:
             zone = row.get("AvailabilityZone", "")
             zones = types.setdefault(itype, {"zones": {}})["zones"]
             zones.setdefault(zone, float(row["SpotPrice"]))  # newest row first
+        for itype, data in types.items():
+            data["zone_volatility"] = {
+                zone: self._record_pool_price((region, itype, zone), price)
+                for zone, price in data["zones"].items()
+            }
         primary = (types.get(self.instance_type) or {}).get("zones")
         if not primary:
             raise RuntimeError(f"No price data available for {region}")
@@ -182,7 +198,8 @@ class SpotPriceWatcher:
         )
 
         risk = {
-            k: v for k, v in types[self.instance_type].items() if k != "zones"
+            k: v for k, v in types[self.instance_type].items()
+            if k not in ("zones", "zone_volatility")
         }
         return {
             "price": latest,

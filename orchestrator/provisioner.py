@@ -1,9 +1,16 @@
 """Pool-authoritative AWS provisioning and explicit V2 emulation."""
 
-from common_time import utc_now
+import logging
+import subprocess
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+
+from common_time import utc_now
+
+
+log = logging.getLogger(__name__)
+
+_GONE = {"terminated", "shutting-down", "stopped", "stopping"}
 
 
 @dataclass
@@ -15,6 +22,12 @@ class ProvisionResult:
     operation_id: str = ""
     provisioned_at: object = None
     region: str = ""
+
+
+def _host_key_tag(instance):
+    return next(
+        (t["Value"] for t in instance.get("Tags", []) if t["Key"] == "host_key"), None
+    )
 
 
 class Provisioner:
@@ -30,7 +43,9 @@ class Provisioner:
         ec2_factory=None,
         lease_region=None,
         lease_table="spot_arbitrage_control_plane_lease",
+        known_hosts_path=None,
     ):
+        self.known_hosts_path = known_hosts_path
         self.key_name = key_name
         self.max_spot_price = max_spot_price
         self._operations = {}
@@ -50,10 +65,12 @@ class Provisioner:
                 ):
                     self._regions[result["instance_id"]] = result["region"]
 
+    # The launch must give up before the coordinator's 300 s step timeout does,
+    # so a slow instance is stopped here instead of becoming an unknown outcome.
     def provision_from_pool(
-        self, definition, operation_id=None, timeout=300, tags=None
+        self, definition, operation_id=None, timeout=240, tags=None
     ):
-        from orchestrator.instance_manager import provision_instance
+        from orchestrator.instance_manager import LaunchFailed, provision_instance
         from storage.pool_registry import validate_pool_definition
 
         errors = validate_pool_definition(definition)
@@ -81,17 +98,33 @@ class Provisioner:
                 self._operations[operation_id] = result
                 self._regions[result.instance_id] = result.region
                 return result
+            if journal["state"] == "FAILED":
+                raise LaunchFailed(journal.get("error") or "recorded launch failed")
         tags = {
             **(tags or {}),
             "operation_id": operation_id,
             "managed_by": "spot-arbitrage-v2",
         }
-        from orchestrator.worker_bootstrap import control_userdata
+        from orchestrator.worker_bootstrap import control_userdata, new_host_key
 
+        private_key = None
+        if self.known_hosts_path:
+            try:
+                # The tag lets a restarted controller learn the key from AWS.
+                private_key, tags["host_key"] = new_host_key()
+            except (OSError, subprocess.SubprocessError) as exc:
+                # Nothing was sent to AWS, so this must not look uncertain.
+                error = f"worker host key could not be created: {exc}"
+                if self.operation_store is not None:
+                    self.operation_store.finish(
+                        journal["operation_id"], "FAILED", error=error
+                    )
+                raise LaunchFailed(error) from exc
         user_data = control_userdata(
-            int(tags.get("execution_epoch", 0)), self.lease_region, self.lease_table
+            int(tags.get("execution_epoch", 0)), self.lease_region, self.lease_table,
+            host_private_key=private_key,
         )
-        iid, ip, dns = provision_instance(
+        launch = dict(
             region=definition["region"],
             ami_id=definition["ami_id"],
             security_group_id=definition["security_group_id"],
@@ -106,6 +139,14 @@ class Provisioner:
             user_data=user_data,
             storage_gb=definition.get("storage_gb"),
         )
+        try:
+            iid, ip, dns = provision_instance(**launch)
+        except LaunchFailed as exc:
+            if self.operation_store is not None:
+                self.operation_store.finish(
+                    journal["operation_id"], "FAILED", error=str(exc)
+                )
+            raise
         result = ProvisionResult(
             iid,
             ip,
@@ -119,12 +160,68 @@ class Provisioner:
             self.operation_store.finish(
                 journal["operation_id"], "SUCCEEDED", result=result
             )
-        self._operations[operation_id] = result
         self._regions[iid] = definition["region"]
+        self._pin(ip, tags.get("host_key"))
+        self._operations[operation_id] = result
         return result
+
+    def _pin(self, host, public_key):
+        if self.known_hosts_path and public_key:
+            from orchestrator.worker_bootstrap import pin_host_key
+
+            pin_host_key(self.known_hosts_path, host, public_key)
+
+    def pin_running_workers(self):
+        """Restore SSH trust when this controller starts with other known hosts."""
+        for region in self.regions:
+            for instance in self._managed_instances(region, ["running"]):
+                if instance.get("PublicIpAddress"):
+                    self._pin(instance["PublicIpAddress"], _host_key_tag(instance))
+
+    def _managed_instances(self, region, states):
+        pages = self._client(region).get_paginator("describe_instances").paginate(
+            Filters=[
+                {"Name": "tag:managed_by", "Values": ["spot-arbitrage-v2"]},
+                {"Name": "instance-state-name", "Values": states},
+            ]
+        )
+        return [
+            instance
+            for page in pages
+            for reservation in page["Reservations"]
+            for instance in reservation["Instances"]
+        ]
+
+    def list_managed_instances(self):
+        """Every instance of ours that still costs money, and the regions not checked."""
+        found, failed = [], []
+        # Journalled regions too: a region dropped from the settings may hold workers.
+        for region in sorted({*self.regions, *self._regions.values()}):
+            try:
+                # Stopped instances still pay for their disks.
+                rows = self._managed_instances(
+                    region, ["pending", "running", "stopping", "stopped"]
+                )
+            except Exception as exc:
+                log.warning("Instances in %s could not be listed: %s", region, exc)
+                failed.append(region)
+                continue
+            found.extend({**row, "region": region} for row in rows)
+        return found, failed
 
     def get_operation_status(self, operation_id):
         result = self._operations.get(operation_id)
+        if result is None and self.operation_store is not None:
+            try:
+                journal = self.operation_store.get_by_key(f"provider:{operation_id}")
+            except KeyError:
+                journal = {}
+            if journal.get("state") == "FAILED":
+                return {
+                    "operation_id": operation_id,
+                    "state": "FAILED",
+                    "error": journal.get("error"),
+                }
         if result is None:
             for region in self.regions:
                 ec2 = self._client(region)
@@ -148,18 +245,21 @@ class Provisioner:
                 if instances:
                     instance = instances[0]
                     self._regions[instance["InstanceId"]] = region
-                    if instance["State"]["Name"] == "running" and instance.get(
-                        "PublicIpAddress"
+                    status = instance["State"]["Name"]
+                    if status in _GONE or (
+                        status == "running" and instance.get("PublicIpAddress")
                     ):
                         result = ProvisionResult(
                             instance["InstanceId"],
-                            instance["PublicIpAddress"],
+                            instance.get("PublicIpAddress") or "",
                             instance.get("PublicDnsName", ""),
-                            "running",
+                            status,
                             operation_id,
                             None,
                             region,
                         )
+                        if status == "running":
+                            self._pin(result.public_ip, _host_key_tag(instance))
                         self._operations[operation_id] = result
                         break
             if result is None:
@@ -170,7 +270,7 @@ class Provisioner:
             "state": "SUCCEEDED"
             if state == "running"
             else "FAILED"
-            if state in {"terminated", "shutting-down", "stopped", "stopping"}
+            if state in _GONE
             else "UNKNOWN",
             "instance_id": result.instance_id,
             "result": result,

@@ -76,7 +76,6 @@ def test_plan_restart_completion_and_discovery(resource):
     )
     b = PlanStore(dynamodb_resource=resource)
     assert b.list_active()[0]["plan_id"] == "p"
-    assert b.find_preemptible_plan("j", "m")["plan_id"] == "p"
     b.update_step_state("p", "s", "PENDING", "RUNNING", operation_id="op")
     assert a.get_plan("p")["steps"][0]["operation_id"] == "op"
     b.mark_plan_outcome("p", "FAILED")

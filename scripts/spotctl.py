@@ -103,6 +103,8 @@ def cmd_status(args):
     print(f"epoch:   {job.get('execution_epoch', 0)}")
     print(f"active:  {job.get('active_migration_id')}")
     print(f"progress:{job.get('progress')}")
+    if job.get("state") == "PENDING" and job.get("admission_error"):
+        print(f"waiting: {job['admission_error']}")
     contract = job.get("workload_contract") or {}
     if contract:
         res = contract.get("resources", {})

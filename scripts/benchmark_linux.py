@@ -6,11 +6,16 @@ time once 20 exist, median x 1.5 before that), as the controller predicts
 it from history. A pair is approved when the work left at the decision
 point covers that cost within the overhead limit; it paid back when its real added time did. Pairs the rule would
 refuse are reported as must-defer and are not judged.
+
+--resume continues a run that was stopped between sittings. Only a pair that
+was cut off is redone; a pair that failed ends the run, so failures cannot be
+retried until they pass.
 """
 
 import argparse
 import json
 import math
+import os
 import statistics
 import subprocess
 import sys
@@ -91,8 +96,44 @@ def write_report(output, report):
     )
     report["cp4_profile_passed"] = report["passed"] and len(approved) >= CP4_MINIMUM_PAIRS
     temporary = output / "benchmark.json.tmp"
-    temporary.write_text(json.dumps(report, indent=2))
+    with temporary.open("w") as stream:
+        stream.write(json.dumps(report, indent=2))
+        stream.flush()
+        os.fsync(stream.fileno())  # the host may lose power between sittings
     temporary.replace(output / "benchmark.json")
+
+
+# A resumed run must measure the same software as its earlier pairs.
+IDENTITY_FIELDS = ("workload_sha256", "control_digest", "criu_sha256", "kernel")
+
+
+def resume_report(output, fresh):
+    """The saved report, ready for its next sitting; ValueError if unusable."""
+    report = json.loads((output / "benchmark.json").read_text())
+    changed = [
+        key for key, value in fresh.items()
+        if key not in ("pairs", "complete", "sittings", "interrupted") and report.get(key) != value
+    ]
+    if changed:
+        raise ValueError("settings differ from the saved run: " + ", ".join(changed))
+    if report.get("failure"):
+        raise ValueError(f"the saved run failed and cannot be resumed: {report['failure']}")
+    if report["complete"]:
+        return report
+    report["sittings"] += 1
+    number = len(report["pairs"]) + 1
+    cut_off = sorted(output.glob(f"pair-{number}-*"))
+    if cut_off:
+        report["interrupted"].append({"pair": number, "sitting": report["sittings"] - 1})
+    for directory in cut_off:  # kept as evidence, never judged
+        directory.rename(output / f"interrupted-{len(report['interrupted'])}-{directory.name}")
+    return report
+
+
+def check_identity(pairs, pair):
+    changed = [key for key in IDENTITY_FIELDS if pairs and pairs[0][key] != pair[key]]
+    if changed:
+        raise RuntimeError("software changed since the first pair: " + ", ".join(changed))
 
 
 def main():
@@ -106,6 +147,10 @@ def main():
         "--hardened-cli", action="store_true",
         help="Use the hardened worker profile and the CLI lab service backend",
     )
+    parser.add_argument(
+        "--resume", action="store_true",
+        help="Continue the run saved in --output, or start it if there is none",
+    )
     args = parser.parse_args()
     if args.pairs < 1 or args.ticks < 200:
         parser.error("positive pairs and at least 200 ticks required")
@@ -113,7 +158,6 @@ def main():
     if active:
         parser.error("disable background package updates first: " + ", ".join(active))
     output = Path(args.output).resolve()
-    output.mkdir(parents=True, exist_ok=False)
     report = {
         "aws": "NOT_RUN",
         "profile": {
@@ -129,10 +173,21 @@ def main():
         "completion_overhead_limit": COMPLETION_OVERHEAD_LIMIT,
         "hardened_cli": args.hardened_cli,
         "ticks": args.ticks,
+        "sittings": 1,
+        "interrupted": [],
     }
+    if args.resume and (output / "benchmark.json").exists():
+        try:
+            report = resume_report(output, report)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if report["complete"]:
+            return 0 if report["passed"] else 1
+    else:
+        output.mkdir(parents=True, exist_ok=False)
     try:
         write_report(output, report)
-        for index in range(args.pairs):
+        for index in range(len(report["pairs"]), args.pairs):
             samples = {}
             for kind in (
                 ("baseline", "migration")
@@ -183,13 +238,19 @@ def main():
                 "workload_sha256": samples["migration"]["workload_sha256"],
                 "control_digest": samples["migration"]["control_digest"],
                 "criu_sha256": samples["migration"]["criu_sha256"],
+                "kernel": samples["migration"]["kernel"],
+                "sitting": report["sittings"],
             }
+            check_identity(report["pairs"], pair)
             report["pairs"].append(pair)
             write_report(output, report)
             print(json.dumps(pair), flush=True)
         report["complete"] = True
         write_report(output, report)
         return 0 if report["passed"] else 1
+    except Exception as exc:
+        report["failure"] = f"pair {len(report['pairs']) + 1}: {type(exc).__name__}: {exc}"
+        raise
     finally:
         if not report["complete"]:
             write_report(output, report)

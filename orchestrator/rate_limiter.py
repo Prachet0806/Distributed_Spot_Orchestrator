@@ -99,23 +99,3 @@ class TokenBucketRateLimiter:
                 "max_per_hour": self.max_per_hour,
                 "utilization_pct": (recent_count / self.max_per_hour) * 100,
             }
-
-
-class RateLimitContext:
-    """Context manager for rate-limited operations."""
-
-    def __init__(self, limiter: TokenBucketRateLimiter, timeout: float | None = None):
-        self.limiter = limiter
-        self.timeout = timeout
-        self.acquired = False
-
-    def __enter__(self):
-        self.acquired = self.limiter.acquire(timeout=self.timeout)
-        if not self.acquired:
-            raise RuntimeError("Rate limit: Could not acquire within timeout")
-        return self
-
-    def __exit__(self, _exc_type, _exc_val, _exc_tb):
-        if self.acquired:
-            self.limiter.release()
-        return False

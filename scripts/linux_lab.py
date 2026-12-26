@@ -589,6 +589,14 @@ def main():
             if result["returncode"] != 0:
                 raise RuntimeError(result)
             identity = json.loads(result["stdout"])
+            # A job frozen before its first saved tick has no progress to
+            # validate; on a busy host that takes longer than the setup below.
+            started = source.run_command(
+                "for i in $(seq 300); do test -s /opt/job_workspace/progress.json && exit 0; "
+                "sleep 0.1; done; exit 1"
+            )
+            if started["returncode"] != 0:
+                raise RuntimeError("workload saved no progress within 30 s")
 
             def assert_boundary(host, pid):
                 if not args.hardened:
@@ -634,7 +642,8 @@ def main():
                 (output / "ready").touch()
             if args.baseline:
                 completion_path = lab / "source/workspace/completion.json"
-                completion = wait_completion(completion_path, workload_wait + 60)
+                # Same allowance as a migrated run: a slow host is measured, not failed.
+                completion = wait_completion(completion_path, 2 * workload_wait + 60)
                 assert completion["state"] == "COMPLETED"
                 workload_log = (lab / "source/workspace/workload.log").read_text()
                 results = [

@@ -214,14 +214,14 @@ def _source_terminated_event():
 
 
 def test_source_terminated_routes_to_reconciliation():
-    recon = ReconciliationManager(_Reg(), None, None)
+    recon = ReconciliationManager(_Reg(), None)
     findings = ing.dispatch_to_reconciliation(_source_terminated_event(), recon)
     assert len(findings) == 1
     assert findings[0].mismatch_type == MismatchType.SOURCE_STILL_ALIVE_AFTER_FENCE
 
 
 def test_spot_interruption_never_auto_files_finding():
-    recon = ReconciliationManager(_Reg(), None, None)
+    recon = ReconciliationManager(_Reg(), None)
     evt = ing.ingest_interruption(_flag(), job_id="job-1", baseline=BASELINE)
     assert ing.dispatch_to_reconciliation(evt, recon) == []
 
@@ -229,7 +229,7 @@ def test_spot_interruption_never_auto_files_finding():
 def test_build_dispatcher_wires_recon_and_late_binds():
     dispatcher = ing.build_dispatcher(EventLedger(), reconciliation=None)
     assert "SOURCE_TERMINATED" in dispatcher.consumers
-    recon = ReconciliationManager(_Reg(), None, None)
+    recon = ReconciliationManager(_Reg(), None)
     dispatcher.set_reconciliation_manager(recon)
     dispatcher.dispatch(_source_terminated_event())
     gated = [

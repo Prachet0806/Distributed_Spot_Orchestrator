@@ -884,19 +884,13 @@ def test_plan_admission_and_outcome_hygiene():
     # Duplicate admission (retried tick) is tolerated, never duplicated.
     _admit_plan_to_store(store, plan)
     assert len(store.list_active()) == 1
-    # Lookup finds the pre-fence arbitrage plan for pre-emption.
-    found = store.find_preemptible_plan("j1", plan.migration_id)
-    assert found is not None and found["plan_id"] == plan.plan_id
     # Terminal marking removes it from the active set (write-once).
     _mark_plan_outcome(store, plan, "SUCCEEDED")
     assert store.list_active() == []
-    assert store.find_preemptible_plan("j1", plan.migration_id) is None
     with pytest.raises(Exception):
         store.mark_plan_outcome(plan.plan_id, "FAILED")
-    # EMERGENCY plans are never pre-emption candidates.
     em = _wiring_plan(regime="EMERGENCY")
     _admit_plan_to_store(store, em)
-    assert store.find_preemptible_plan("j1", em.migration_id) is None
     # Unknown plan/outcome surface loudly (fail-closed, not silent).
     with pytest.raises(Exception):
         store.mark_plan_outcome("nope", "SUCCEEDED")
@@ -904,18 +898,6 @@ def test_plan_admission_and_outcome_hygiene():
         store.mark_plan_outcome(em.plan_id, "BOGUS")
     with pytest.raises(Exception):
         store.put_plan_doc({})
-
-
-def test_preemptible_lookup_scoped_to_job_attempt():
-    """Lookup never crosses job or migration-attempt boundaries."""
-    from orchestrator.main import _admit_plan_to_store
-    from storage.plan_store import PlanStore
-
-    store = PlanStore()
-    plan = _wiring_plan(job_id="j1")
-    _admit_plan_to_store(store, plan)
-    assert store.find_preemptible_plan("other-job", plan.migration_id) is None
-    assert store.find_preemptible_plan("j1", "other-attempt") is None
 
 
 def test_requirements_carry_runtime_drift_identity():

@@ -79,5 +79,4 @@ def test_v2_baseline_loads_frozen_values():
     assert base["policy"]["cooldown_seconds"] == 900
     assert base["policy"]["min_favorable_observations"] == 3
     assert base["recovery"]["allow_cold_restart"] is False
-    assert base["concurrency"]["max_concurrent_migrations"] == 3
-    assert base["transfer"]["multipart_part_size_bytes"] == 67108864
+    assert base["retry"]["operation_max_attempts"] == 3

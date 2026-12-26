@@ -402,43 +402,6 @@ def make_persist_status_provider_for(storage, checkpoint_store, operation_store)
     return _status
 
 
-def make_fence_hooks_for(transport_factory, sudo_kill: bool = True, pid_resolver=None):
-    """Fence hooks resolving source host/pid per plan.
-
-    `pid_resolver(plan)` returns `(host, pid)`; defaults to reading
-    `plan`/`job` attributes populated by the orchestrator loop.
-    """
-
-    def _resolve(plan):
-        if pid_resolver is not None:
-            return pid_resolver(plan)
-        host = getattr(plan, "source_host", None)
-        pid = getattr(plan, "pid", None)
-        return host, pid
-
-    def _terminate(plan):
-        host, pid = _resolve(plan)
-        if not host or not pid:
-            raise RuntimeError("fence terminate: no source host/pid on plan")
-        kill = "sudo kill -9" if sudo_kill else "kill -9"
-        transport_factory(host).run_command(f"{kill} {int(pid)}", timeout=30.0)
-
-    def _verify(plan):
-        host, pid = _resolve(plan)
-        if not host or not pid:
-            raise RuntimeError("fence verify: no source host/pid on plan")
-        res = transport_factory(host).run_command(f"ps -p {int(pid)}", timeout=30.0)
-        rc = int(res.get("returncode", 0))
-        if rc not in (0, 1):
-            raise RuntimeError("fencing verification transport is uncertain")
-        return rc == 1
-
-    def _invalidate(plan):
-        return True
-
-    return {"invalidate": _invalidate, "terminate": _terminate, "verify": _verify}
-
-
 def _checkpoint_snapshot(images):
     import json
 

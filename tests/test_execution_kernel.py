@@ -576,8 +576,9 @@ def test_postfence_supersession_rejected(tmp_path):
     coord._execution_state = MigrationExecutionState(
         plan=_plan(), current_state=MigrationState.FENCING
     )
-    with pytest.raises(MigrationFailed, match="post-fence"):
-        coord.supersede_and_replan(MigrationPlanner(), "newer plan")
+    coord._handle_superseded("newer plan")
+    assert coord._execution_state.current_state != MigrationState.SUPERSEDED
+    assert reg.get("job-1")["state"] != "RUNNING"
 
 
 @pytest.mark.parametrize(

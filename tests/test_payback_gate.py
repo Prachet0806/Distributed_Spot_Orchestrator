@@ -1,6 +1,7 @@
 """ADR-027: a migration is justified only if the work left covers its measured cost."""
 
 import importlib.util
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -157,3 +158,93 @@ def test_history_survives_a_restart_through_the_store():
     assert after.cutover_estimate(10 * MIB) == before.cutover_estimate(10 * MIB)
     assert after._records[0].outcome is MigrationOutcome.SUCCESS
     assert after._records[0].restore_rate_ratio == 0.5
+
+
+def test_benchmark_resume_redoes_a_cut_off_pair_but_never_a_failed_one(tmp_path, monkeypatch):
+    bench = _benchmark()
+    output = tmp_path / "run"
+    calls = []
+
+    def lab(stop_at=None, error=None, kernel="k1"):
+        def run(command, **_):
+            directory = Path(command[command.index("--output") + 1])
+            calls.append(directory.name)
+            if directory.name == stop_at:
+                raise error
+            baseline = "--baseline" in command
+            (directory / "linux-evidence.json").write_text(json.dumps({
+                "final_result": 1, "completion_seconds": 100.0 if baseline else 105.0,
+                "migration_started_seconds": 1.0, "workload_sha256": "w",
+                "control_digest": "c", "criu_sha256": "r", "kernel": kernel,
+            }))
+        monkeypatch.setattr(bench.subprocess, "run", run)
+
+    def sitting(ticks="200"):
+        monkeypatch.setattr(bench.sys, "argv", [
+            "bench", "--output", str(output), "--pairs", "3", "--ticks", ticks, "--resume"])
+        return bench.main()
+
+    monkeypatch.setattr(bench, "background_updates_active", lambda: [])
+    lab("pair-2-baseline", KeyboardInterrupt())  # stopped, not failed
+    with pytest.raises(KeyboardInterrupt):
+        sitting()
+    with pytest.raises(SystemExit):
+        sitting(ticks="300")  # other settings
+
+    calls.clear()
+    lab("pair-3-migration", RuntimeError("restore failed"))
+    with pytest.raises(RuntimeError):
+        sitting()
+    assert calls == ["pair-2-migration", "pair-2-baseline", "pair-3-baseline", "pair-3-migration"]
+    report = json.loads((output / "benchmark.json").read_text())
+    assert [p["sitting"] for p in report["pairs"]] == [1, 2]
+    assert report["interrupted"] == [{"pair": 2, "sitting": 1}]
+    assert (output / "interrupted-1-pair-2-migration").is_dir()
+
+    calls.clear()
+    lab()
+    with pytest.raises(SystemExit):
+        sitting()  # a failed pair is final
+    assert calls == []
+
+    # Same settings, but the software changed between sittings.
+    del report["failure"]
+    (output / "benchmark.json").write_text(json.dumps(report))
+    lab(kernel="k2")
+    with pytest.raises(RuntimeError, match="kernel"):
+        sitting()
+
+
+def test_history_reload_keeps_recent_readable_records_only():
+    from storage.history_store import HistoryStore
+
+    store = HistoryStore()
+    history = MigrationHistory(storage=store)
+    for seconds in (10, 11, 12):
+        store.save(_record(history, seconds))
+    history._records[0].started_at -= timedelta(days=40)  # too old to describe today
+    store.save(history._records[0])
+    store.save({"migration_id": "broken", "outcome": "NOT_AN_OUTCOME"})
+
+    assert MigrationHistory(storage=store).load_from_storage() == 2
+    newest = MigrationHistory(storage=store)
+    assert newest.load_from_storage(limit=1) == 1
+    assert newest._records[0].migration_id == history._records[2].migration_id
+
+
+def test_cutover_uses_wall_clock_when_step_times_are_known():
+    history = MigrationHistory()
+    t0 = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    record = _record(history, 0)
+    record.steps = []
+    for name, start, end, result in (
+        ("provisioning", 0, 100, {}),                        # overlaps progress
+        ("checkpointing", 100, 104, {"size_bytes": 10 * MIB}),
+        ("persisting", 104, 110, {}),                         # prestage runs alongside
+        ("transferring", 112, 113, {}),                       # 2 s wait for prestage
+        ("restoring", 113, 115, {}),
+    ):
+        history.record_step(record.migration_id, name, "SUCCEEDED", result, None, end - start,
+                            started_at=t0 + timedelta(seconds=start),
+                            completed_at=t0 + timedelta(seconds=end))
+    assert history._cutover(record) == (10 * MIB, 15.0)  # durations alone sum to 13

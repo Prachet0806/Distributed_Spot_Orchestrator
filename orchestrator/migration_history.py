@@ -1,9 +1,9 @@
-from common_time import utc_now
+from common_time import as_utc, utc_now
 import logging
 import statistics
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
 
@@ -101,25 +101,36 @@ class MigrationHistory:
         self.storage = storage
         self._records: list[MigrationRecord] = []
 
-    def load_from_storage(self) -> int:
-        """Reload persisted records so measured costs and failure rates
-        survive a restart. Returns how many were added.
-        shortcut: scans the whole table once at startup; page or window by
-        date when history reaches many thousands of records."""
+    def load_from_storage(self, max_age_days: float = 30, limit: int = 2000) -> int:
+        """Reload recent persisted records so measured costs and failure rates
+        survive a restart. Older records describe hardware and prices that may
+        have changed, and keeping only the newest `limit` bounds memory.
+        Returns how many were added.
+        shortcut: still reads the whole table once at startup (in scan pages);
+        add a started_at index when the table holds many thousands of rows."""
         if not self.storage:
             return 0
         known = {r.migration_id for r in self._records}
         names = {f.name for f in fields(MigrationRecord)}
+        cutoff = utc_now() - timedelta(days=max_age_days)
         loaded = []
         for doc in self.storage.list_all():
             if doc.get("migration_id") in known:
                 continue
-            values = {k: v for k, v in doc.items() if k in names}
-            values["outcome"] = MigrationOutcome(values["outcome"])
-            for key in ("started_at", "completed_at"):
-                if values.get(key):
-                    values[key] = datetime.fromisoformat(values[key])
-            loaded.append(MigrationRecord(**values))
+            try:
+                values = {k: v for k, v in doc.items() if k in names}
+                values["outcome"] = MigrationOutcome(values["outcome"])
+                for key in ("started_at", "completed_at"):
+                    if values.get(key):
+                        values[key] = datetime.fromisoformat(values[key])
+                record = MigrationRecord(**values)
+            except (KeyError, TypeError, ValueError) as exc:
+                logger.warning("Skipping unreadable history record %s: %s",
+                               doc.get("migration_id"), exc)
+                continue
+            if record.started_at >= cutoff:
+                loaded.append(record)
+        loaded = sorted(loaded, key=lambda r: r.started_at)[-limit:] if limit else []
         self._records = sorted(self._records + loaded, key=lambda r: r.started_at)
         return len(loaded)
 
@@ -186,6 +197,8 @@ class MigrationHistory:
         result: Any = None,
         error: str = None,
         duration: float = 0,
+        started_at: datetime | None = None,
+        completed_at: datetime | None = None,
     ):
         record = self._get(migration_id)
         if record:
@@ -199,6 +212,9 @@ class MigrationHistory:
                     "error": error,
                     "duration_seconds": duration,
                     "timestamp": utc_now().isoformat(),
+                    # When the step really ran; steps are often recorded later.
+                    "started_at": started_at.isoformat() if started_at else None,
+                    "completed_at": completed_at.isoformat() if completed_at else None,
                 }
             )
             if self.storage:
@@ -234,6 +250,15 @@ class MigrationHistory:
     def get_job_history(self, job_id: str) -> list[MigrationRecord]:
         return [r for r in self._records if r.job_id == job_id]
 
+    def last_success_times(self) -> dict[str, float]:
+        """Newest successful migration per job, so a restart keeps cooldowns."""
+        times: dict[str, float] = {}
+        for r in self._records:
+            if r.outcome == MigrationOutcome.SUCCESS and r.completed_at:
+                ts = as_utc(r.completed_at).timestamp()
+                times[r.job_id] = max(ts, times.get(r.job_id, 0.0))
+        return times
+
     def get_recent(self, limit: int = 100) -> list[MigrationRecord]:
         return sorted(self._records, key=lambda r: r.started_at, reverse=True)[:limit]
 
@@ -258,8 +283,14 @@ class MigrationHistory:
         ).get("size_bytes")
         if not steps or not size:
             return None
-        # shortcut: sums step durations, so the O8 persist/prestage overlap
-        # is counted twice (conservative); use phase wall-clock if it matters.
+        if all(s.get("started_at") and s.get("completed_at") for s in steps):
+            # Wall clock from the first step's start to the last step's end:
+            # overlapping steps (O8 persist and prestage) count once, and the
+            # waits between steps, when the job is still frozen, count too.
+            start = min(datetime.fromisoformat(s["started_at"]) for s in steps)
+            end = max(datetime.fromisoformat(s["completed_at"]) for s in steps)
+            return size, (end - start).total_seconds()
+        # Older records lack step times; their summed durations are an estimate.
         return size, sum(s.get("duration_seconds") or 0.0 for s in steps)
 
     def cutover_estimate(self, size_bytes, min_samples: int = 5) -> float | None:
@@ -331,21 +362,3 @@ class MigrationHistory:
                 }
             )
         return out
-
-    def get_feedback_for_risk_model(self) -> list[dict]:
-        records = [r for r in self._records if r.completed_at]
-        return [
-            {
-                "regime": r.regime,
-                "interruption_occurred": r.outcome == MigrationOutcome.FAILED
-                and r.failure_reason
-                and "interrupt" in r.failure_reason.lower(),
-                "provisioning_succeeded": any(
-                    s["step"] == "provisioning" and s["status"] == "SUCCEEDED"
-                    for s in r.steps
-                ),
-                "duration_seconds": r.total_duration_seconds,
-                "cost_actual": None,
-            }
-            for r in records
-        ]

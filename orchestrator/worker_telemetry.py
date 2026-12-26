@@ -295,6 +295,21 @@ class WorkerTelemetryReader:
         except (TelemetryError, TypeError):
             return None
 
+    def progress_file_absent(self) -> bool:
+        """True only when the workload has provably never saved progress.
+        A failed or unclear read is False: missing evidence is not zero."""
+        path = shlex.quote(f"{self.workspace_root}/progress.json")
+        try:
+            res = self.transport.run_command(
+                f"test -e {path} && echo present || echo absent", timeout=15.0
+            )
+        except Exception:
+            return False
+        return (
+            isinstance(res, dict) and res.get("returncode") == 0
+            and res.get("stdout", "").strip() == "absent"
+        )
+
     def run_preflight(
         self,
         pool_id: str,

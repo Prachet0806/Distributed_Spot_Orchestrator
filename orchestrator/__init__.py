@@ -32,7 +32,7 @@ from .candidate_readiness import (
     StorageReadiness,
 )
 from .checkpoint_manager import CheckpointManager, CheckpointResult, RestoreResult
-from .cleanup_executor import CleanupExecutor, CleanupStatus, CleanupType
+from .cleanup_executor import CleanupExecutor
 from .config_loader import load_runtime_config
 from .constants import (
     CONFIG_CACHE_TTL,
@@ -58,7 +58,6 @@ from .cost_risk_evaluator import (
     CostAnalysis,
     CostBreakdown,
     CostRiskEvaluator,
-    RecoveryCostAnalysis,
 )
 from .event_dispatcher import EventConsumer, EventDispatcher
 from .event_ledger import EventLedger, EventLedgerEntry, ProcessingStatus
@@ -136,11 +135,10 @@ from .queries import (
     QueryHandler,
     QueryResult,
 )
-from .rate_limiter import RateLimitContext, TokenBucketRateLimiter
+from .rate_limiter import TokenBucketRateLimiter
 from .reconciliation_manager import (
     MismatchType,
     ReconciliationManager,
-    ReconciliationTrigger,
 )
 from .recovery_feasibility import (
     FeasibilityStatus,
@@ -196,8 +194,6 @@ __all__ = [
     "CheckpointResult",
     "CleanupCommand",
     "CleanupExecutor",
-    "CleanupStatus",
-    "CleanupType",
     "Command",
     "CommandType",
     "CompatibilityAssessment",
@@ -269,7 +265,6 @@ __all__ = [
     "QueryResult",
     "QueryType",
     "RankedCandidate",
-    "RateLimitContext",
     "ReadinessAssessment",
     "ReadinessEngine",
     "ReadinessStatus",
@@ -277,8 +272,6 @@ __all__ = [
     "ReconciliationFinding",
     "ReconciliationFindingEvent",
     "ReconciliationManager",
-    "ReconciliationTrigger",
-    "RecoveryCostAnalysis",
     "RecoveryDecision",
     "RecoveryDecisionKind",
     "RecoveryFeasibility",

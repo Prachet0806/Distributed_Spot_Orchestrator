@@ -21,13 +21,13 @@ from orchestrator.candidate_readiness import ReadinessStatus
 from orchestrator.migration_coordinator import MigrationCoordinator, MigrationState
 from orchestrator.pool_lifecycle import (
     IllegalLifecycleTransition,
-    PoolConcurrencyTracker,
     PoolLifecycle,
     eligible_for_regime,
     normalize_lifecycle,
     transition_lifecycle,
 )
 from storage.audit_store import AuditStore
+from storage.pool_reservations import PoolReservations
 
 
 def _inp(pool, lifecycle="ACTIVE", total_cost=5.0, risk=0.2, cap=0.9):
@@ -98,31 +98,7 @@ def test_regime_eligibility_matrix():
     assert eligible_for_regime(PoolLifecycle.ACTIVE, "PROACTIVE")
 
 
-# -- tracker --
-def test_tracker_admit_exhaust_release_and_slot():
-    t = PoolConcurrencyTracker(default_max=2)
-    t.configure("pool-a", 1)
-    assert t.would_admit("pool-a") and t.admit("pool-a")
-    assert not t.would_admit("pool-a") and not t.admit("pool-a")
-    t.release("pool-a")
-    assert t.admit("pool-a")
-    t.release("pool-a")
-    t.release("pool-a")  # never negative
-    assert t.active_for("pool-a") == 0
-    t1 = PoolConcurrencyTracker(default_max=1)
-    with t1.slot("pool-b") as ok:
-        assert ok and not t1.would_admit("pool-b")
-    assert t1.active_for("pool-b") == 0
-
-
-def test_tracker_default_limit_applies_without_configure():
-    t = PoolConcurrencyTracker(default_max=2)
-    assert t.admit("pool-x") and t.admit("pool-x")
-    assert not t.admit("pool-x")
-    assert t.limit_for("pool-x") == 2
-
-
-# -- placement exclusions (guard 1) --
+# -- placement exclusions --
 def test_placement_excludes_retiring_and_degraded_for_emergency():
     eng = PlacementEngine(PlacementPolicy(version="v3"))
     rec = eng.rank(
@@ -157,21 +133,7 @@ def test_placement_excludes_retiring_and_degraded_for_emergency():
     assert rec.selected_candidate_id == "pool-deg"  # degraded ok off-emergency
 
 
-def test_placement_excludes_exhausted_pool_as_capacity_unavailable():
-    eng = PlacementEngine(PlacementPolicy(version="v3"))
-    t = PoolConcurrencyTracker(default_max=1)
-    assert t.admit("pool-full")  # saturate outside placement
-    rec = eng.rank(
-        [_inp("pool-full", total_cost=0.01), _inp("pool-good", total_cost=9.0)],
-        concurrency=t,
-    )
-    assert rec.selected_candidate_id == "pool-good"
-    by_id = {r.pool_id: r for r in rec.ranked_candidates}
-    assert by_id["pool-full"].eligibility == PlacementEligibility.INELIGIBLE_CONCURRENCY
-    assert t.active_for("pool-full") == 1  # peek consumed nothing
-
-
-# -- coordinator execution guard (guard 2) --
+# -- coordinator execution guard --
 def _registry(tmp_path):
     from storage.memory_registry import MemoryRegistry
 
@@ -237,8 +199,8 @@ def test_coordinator_refuses_provisioning_when_pool_exhausted(tmp_path):
     from orchestrator.checkpoint_manager import CheckpointManager
 
     reg = _registry(tmp_path)
-    t = PoolConcurrencyTracker(default_max=1)
-    assert t.admit("pool-t")  # another migration holds the only slot
+    t = PoolReservations()
+    assert t.reserve("pool-t", "other", 1)  # another migration holds the only slot
 
     dump_calls = []
 
@@ -272,43 +234,32 @@ def test_coordinator_refuses_provisioning_when_pool_exhausted(tmp_path):
         validator=SimpleNamespace(),
         cleanup_executor=SimpleNamespace(cleanup_migration=lambda *a, **_k: None),
         step_timeout_seconds=5.0,
-        pool_concurrency=t,
+        pool_reservations=t,
+        pool_definition_provider=lambda _: {"max_concurrent_migrations": 1},
         sleep_fn=lambda s: None,
     )
     out = coord.execute_plan(_plan())
     assert out.current_state == MigrationState.FAILED
-    assert t.active_for("pool-t") == 1  # foreign slot untouched
+    assert t._docs.get("pool-t")["migrations"] == ["other"]  # foreign slot untouched
     assert reg.get("job-1")["state"] in ("RUNNING", "RECOVERY_REQUIRED")
 
 
-def test_coordinator_releases_slot_on_terminal_failure(tmp_path):
-    from orchestrator.checkpoint_manager import CheckpointManager
-
-    reg = _registry(tmp_path)
-    t = PoolConcurrencyTracker(default_max=1)
-
-    def _dump(job_id, pid, host, timeout=300.0, operation_id=None):
-        raise RuntimeError("uncoded dump failure")
+def test_coordinator_releases_slot_only_at_a_safe_outcome(tmp_path):
+    t = PoolReservations()
 
     coord = MigrationCoordinator(
-        audit_store=AuditStore(),
-        registry=reg,
-        provisioner=SimpleNamespace(),
-        checkpoint_manager=CheckpointManager(
-            storage=SimpleNamespace(upload=lambda *a, **_k: None, bucket="b"),
-            dump_handler=_dump,
-        ),
-        transfer_manager=SimpleNamespace(),
-        validator=SimpleNamespace(),
-        cleanup_executor=SimpleNamespace(cleanup_migration=lambda *a, **_k: None),
-        step_timeout_seconds=5.0,
-        pool_concurrency=t,
-        sleep_fn=lambda s: None,
+        registry=None, provisioner=None, checkpoint_manager=None,
+        transfer_manager=None, validator=None, cleanup_executor=None,
+        pool_reservations=t,
+        pool_definition_provider=lambda _: {"max_concurrent_migrations": 1},
     )
-    # Force slot held pre-provisioning path: saturate via checkpoint success
-    # is complex; directly exercise acquire/release pairing instead.
-    coord._execution_state = SimpleNamespace(plan=_plan(), pool_slot_held=False)
+    coord._execution_state = state = SimpleNamespace(
+        plan=_plan(), pool_slot_held=False, rollback_verified=False,
+        current_state=MigrationState.FAILED,
+    )
     coord._acquire_pool_slot()
-    assert t.active_for("pool-t") == 1
+    coord._release_pool_slot()  # uncertain outcome keeps the slot
+    assert len(t._docs.get("pool-t")["migrations"]) == 1
+    state.current_state = MigrationState.ABORTED
     coord._release_pool_slot()
-    assert t.active_for("pool-t") == 0
+    assert t._docs.get("pool-t")["migrations"] == []

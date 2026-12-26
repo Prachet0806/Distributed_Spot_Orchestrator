@@ -1,12 +1,9 @@
 """Phase 4: validator L1-L4 verdicts + reconciliation lifecycle/gate/remediation."""
 
-import pytest
 
 from orchestrator.reconciliation_manager import (
-    FindingStatus,
     MismatchType,
     ReconciliationManager,
-    ReconciliationTrigger,
 )
 from orchestrator.validator import ValidationLevel, ValidationResult
 from tests.support import emulated_validator
@@ -158,15 +155,6 @@ class _Infra:
         return self.states.get(instance_id, "RUNNING")
 
 
-class _Cleanup:
-    def __init__(self):
-        self.calls = []
-
-    def cleanup_orphan(self, resource_id, resource_type="instance"):
-        self.calls.append((resource_id, resource_type))
-        return True
-
-
 def _job(job_id="j1", state="RUNNING", epoch=0, active=None, inst="i-1"):
     return {
         "job_id": job_id,
@@ -183,25 +171,9 @@ def test_v2_taxonomy():
     assert MismatchType.DANGLING_MIGRATION_REFERENCE.value
 
 
-def test_finding_lifecycle_and_illegal_rejected():
-    reg = _Reg([_job()])
-    mgr = ReconciliationManager(reg, None, _Cleanup())
-    found = mgr.report_event(
-        {"event_type": "EPOCH_CONFLICT", "job_id": "j1", "execution_epoch": 0}
-    )
-    assert len(found) == 1
-    fid = found[0].finding_id
-    # REQUEST_REMEDIATION path advances OPEN→ACK→REMEDIATING during processing.
-    assert mgr.get_finding(fid).status == FindingStatus.REMEDIATING
-    mgr.resolve_finding(fid)
-    assert mgr.get_finding(fid).status == FindingStatus.RESOLVED
-    with pytest.raises(RuntimeError):
-        mgr.transition_finding(fid, FindingStatus.OPEN)
-
-
 def test_ownership_gate_blocks_job():
     reg = _Reg([_job(state="MIGRATING", active="m1")])
-    mgr = ReconciliationManager(reg, None, _Cleanup())
+    mgr = ReconciliationManager(reg, None)
     mgr.report_event(
         {
             "event_type": "SPLIT_BRAIN",
@@ -222,38 +194,31 @@ def test_sweep_finds_dangling_stale_and_infra_mismatch():
         ]
     )
     infra = _Infra({"i-1": "RUNNING", "i-2": "RUNNING", "i-3": "TERMINATED"})
-    mgr = ReconciliationManager(reg, infra, _Cleanup())
-    found = mgr.reconcile(ReconciliationTrigger.PERIODIC_SWEEP)
+    mgr = ReconciliationManager(reg, infra)
+    found = mgr.reconcile()
     kinds = {(f.job_id, f.mismatch_type) for f in found}
     assert ("j1", MismatchType.DANGLING_MIGRATION_REFERENCE) in kinds
     assert ("j2", MismatchType.STALE_MIGRATION) in kinds
     assert ("j3", MismatchType.REGISTRY_INFRASTRUCTURE_MISMATCH) in kinds
 
 
-def test_preauthorized_cleanup_resolves_directly():
-    reg = _Reg([_job()])
-    cleanup = _Cleanup()
-    mgr = ReconciliationManager(reg, None, cleanup)
-    finding = mgr._new_finding(
-        job_id="j1",
-        migration_id=None,
-        mismatch_type=MismatchType.ORPHAN_CHECKPOINT,
-        trigger=ReconciliationTrigger.PERIODIC_SWEEP,
-        details={"resource_id": "chk-tmp", "resource_type": "checkpoint"},
-        remediation={"type": "DELETE_TEMPORARY", "reason": "t", "pre_authorized": True},
-    )
-    mgr._findings[finding.finding_id] = finding
-    mgr._process_finding(finding)
-    assert cleanup.calls == [("chk-tmp", "checkpoint")]
-    assert mgr.get_finding(finding.finding_id).status == FindingStatus.RESOLVED
-
-
 def test_general_remediation_routes_via_callback():
     reg = _Reg([_job()])
     seen = []
-    mgr = ReconciliationManager(reg, None, _Cleanup(), remediation_callback=seen.append)
+    mgr = ReconciliationManager(reg, None, remediation_callback=seen.append)
     mgr.report_event(
         {"event_type": "TARGET_LOST", "job_id": "j1", "migration_id": "m9"}
     )
-    assert seen and seen[0].finding_id
-    assert seen[0].action_type == MismatchType.TARGET_MISSING.value
+    assert seen
+    assert seen[0].mismatch_type == MismatchType.TARGET_MISSING
+
+
+def test_persisting_problem_keeps_one_record_and_clears_when_fixed():
+    reg = _Reg([_job("j2", state="RUNNING", active="m-old", inst="i-2")])
+    mgr = ReconciliationManager(reg, _Infra({}))
+    for _ in range(3):
+        mgr.reconcile()
+    assert len(mgr.list_findings()) == 1
+    reg.jobs["j2"]["active_migration_id"] = None
+    mgr.reconcile()
+    assert mgr.list_findings() == []

@@ -208,7 +208,7 @@ def test_refusal_files_reconciliation_finding():
         def list_by_state(self, state):
             return [dict(j) for j in self.jobs.values() if j.get("state") == state]
 
-    recon = ReconciliationManager(_Reg(), None, None)
+    recon = ReconciliationManager(_Reg(), None)
     findings = wctl.file_refusal(
         ctl.refusals[-1], recon, job_id="job-1", migration_id="m-1"
     )

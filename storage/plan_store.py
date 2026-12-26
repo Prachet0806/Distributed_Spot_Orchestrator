@@ -207,23 +207,6 @@ class PlanStore:
             out.append(deepcopy(doc))
         return out
 
-    def find_preemptible_plan(self, job_id: str, migration_id: str) -> dict | None:
-        """S16 trigger lookup: newest non-terminal, non-EMERGENCY plan doc
-        for this job+attempt (pre-fence arbitrage eligible for emergency
-        pre-emption). None when nothing qualifies. Read-only."""
-        cands = [
-            doc
-            for doc in self._docs.all()
-            if doc.get("job_id") == job_id
-            and doc.get("migration_id") == migration_id
-            and doc.get("outcome") not in self.PLAN_OUTCOMES
-            and str(doc.get("regime", "")).upper() != "EMERGENCY"
-        ]
-        if not cands:
-            return None
-        cands.sort(key=lambda d: d.get("created_at", ""))
-        return deepcopy(cands[-1])
-
     def save_execution_context(self, plan_id, context):
         with self._docs.lock:
             doc = self.get_plan(plan_id)

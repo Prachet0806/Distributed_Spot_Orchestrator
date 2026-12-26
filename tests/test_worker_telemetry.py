@@ -212,3 +212,36 @@ def test_reader_round_trip_and_loss_is_none():
         clock=lambda: NOW,
     )
     assert garbage.read_heartbeat() is None
+
+
+def test_progress_file_absent_only_on_a_clean_absent_answer():
+    class Answer:
+        def __init__(self, result):
+            self.result = result
+
+        def run_command(self, command, timeout=60.0):
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+
+    def absent(result):
+        return WorkerTelemetryReader(Answer(result)).progress_file_absent()
+
+    assert absent({"returncode": 0, "stdout": "absent\n"}) is True
+    assert absent({"returncode": 0, "stdout": "present\n"}) is False
+    assert absent({"returncode": 255, "stdout": ""}) is False  # ssh failed
+    assert absent(OSError("unreachable")) is False
+
+
+def test_zero_progress_on_both_sides_passes_state_equivalence():
+    from orchestrator.validator import ValidationLevel, Validator
+
+    # The controller's contract (orchestrator/main.py) compares progress only.
+    contract = {"version": "v2", "metrics": {
+        "progress_delta": {"tolerance_type": "RELATIVE", "value": 0.05}}}
+    check = Validator()._check_l3_state_equivalence(
+        {"progress_delta": 0.0}, {"progress_delta": 0.0}, contract)
+    assert check.level is ValidationLevel.L3_TOLERANCE_BOUNDED and check.passed
+    moved = Validator()._check_l3_state_equivalence(
+        {"progress_delta": 0.0}, {"progress_delta": 0.01}, contract)
+    assert not moved.passed

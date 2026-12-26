@@ -3,8 +3,33 @@ import logging
 import uuid
 
 import boto3
+from botocore.exceptions import BotoCoreError, ClientError, HTTPClientError
 
 logger = logging.getLogger(__name__)
+
+# AWS reports these refusals as 5xx, but they still mean nothing was launched.
+_REFUSED_5XX = {
+    "InsufficientInstanceCapacity",
+    "InsufficientHostCapacity",
+    "InsufficientReservedInstanceCapacity",
+    "RequestLimitExceeded",
+}
+
+
+class LaunchFailed(RuntimeError):
+    """The launch failed and no instance is left running."""
+
+
+def _launch_refused(exc) -> bool:
+    """True when AWS definitely launched nothing; anything else is uncertain."""
+    if isinstance(exc, ClientError):
+        code = exc.response.get("Error", {}).get("Code")
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 500)
+        return code in _REFUSED_5XX or (
+            400 <= status < 500 and code != "IdempotentParameterMismatch"
+        )
+    # Other botocore errors (credentials, parameters) happen before sending.
+    return isinstance(exc, BotoCoreError) and not isinstance(exc, HTTPClientError)
 
 
 def provision_instance(
@@ -42,7 +67,8 @@ def provision_instance(
 
     Raises:
         ValueError: If inputs are invalid
-        RuntimeError: If provisioning fails
+        LaunchFailed: If the launch failed and no instance is left running
+        ConnectionError: If an instance may exist; query it before retrying
     """
     # Input validation
     if not region or not isinstance(region, str):
@@ -134,9 +160,14 @@ def provision_instance(
 
     try:
         resp = ec2.run_instances(MinCount=1, MaxCount=1, **launch_spec)
-        instance = resp["Instances"][0]
-        instance_id = instance["InstanceId"]
+        instance_id = resp["Instances"][0]["InstanceId"]
+    except Exception as e:
+        logger.error("Failed to launch instance: %s", e)
+        if _launch_refused(e):
+            raise LaunchFailed(f"Instance launch refused: {e}") from e
+        raise ConnectionError(f"Instance launch outcome uncertain: {e}") from e
 
+    try:
         logger.info(f"Instance requested: {instance_id}. Waiting for running state...")
 
         # Wait with timeout
@@ -158,5 +189,12 @@ def provision_instance(
         return instance_id, public_ip, public_dns
 
     except Exception as e:
-        logger.error(f"Failed to provision instance: {e}")
-        raise RuntimeError(f"Instance provisioning failed: {e}")
+        # The caller never learns this ID, so nobody else could stop it.
+        logger.error("Instance %s did not become usable: %s", instance_id, e)
+        try:
+            ec2.terminate_instances(InstanceIds=[instance_id])
+        except Exception as stop_error:
+            raise ConnectionError(
+                f"Instance {instance_id} failed ({e}) and could not be stopped: {stop_error}"
+            ) from e
+        raise LaunchFailed(f"Instance provisioning failed: {e}") from e

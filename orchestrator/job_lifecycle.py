@@ -183,15 +183,16 @@ class JobLifecycle:
             report = self.provisioner.get_operation_status(
                 job["admission_operation_id"]
             )
-            if report.get("state") != "SUCCEEDED":
+            if report.get("state") not in {"SUCCEEDED", "FAILED"}:
                 raise RuntimeError(
                     "cannot cancel until the provisioning outcome is resolved"
                 )
-            result = report["result"]
-            result = result if isinstance(result, dict) else vars(result)
-            job = self._update(
-                job, instance_id=result["instance_id"], region=result["region"]
-            )
+            result = report.get("result")
+            if result is not None:
+                result = result if isinstance(result, dict) else vars(result)
+                job = self._update(
+                    job, instance_id=result["instance_id"], region=result["region"]
+                )
         self.guard()
         if job.get("instance_id"):
             self.provisioner.terminate_owned(

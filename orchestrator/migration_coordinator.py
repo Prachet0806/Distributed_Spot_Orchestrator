@@ -151,10 +151,6 @@ class MigrationCoordinator:
         unknown_poll_interval_seconds: float = 1.0,
         test_harness: bool = False,
         sleep_fn: Callable[[float], None] | None = None,
-        # Track C3 double-guard: PoolConcurrencyTracker. Placement peeks at
-        # admission; the Coordinator acquires before provisioning and
-        # releases at every terminal outcome. None disables the guard.
-        pool_concurrency: Any | None = None,
         # Track B1/I14: append-only AuditStore. FENCE_STARTED is
         # audit-before-irreversible: a failed write blocks fencing.
         audit_store: Any | None = None,
@@ -205,7 +201,6 @@ class MigrationCoordinator:
         self._unknown_poll = unknown_poll_interval_seconds
         self._test_harness = test_harness
         self._sleep = sleep_fn or time.sleep
-        self._pool_concurrency = pool_concurrency
         self._audit_store = audit_store
         self._exec_ctx_sink = execution_context_sink
         self._pool_definition_provider = pool_definition_provider
@@ -809,25 +804,17 @@ class MigrationCoordinator:
             raise MigrationFailed(f"Persistence failed: {e}")
 
     def _acquire_pool_slot(self):
-        """Execution-time concurrency guard (second of the double-guard)."""
+        """Execution-time limit on concurrent migrations into one pool."""
         state = self._execution_state
-        if self.pool_reservations is not None and not state.pool_slot_held:
-            definition = self._pool_definition_provider(state.plan.target_pool_id) or {}
-            if not self.pool_reservations.reserve(
-                state.plan.target_pool_id,
-                state.plan.migration_id,
-                int(definition.get("max_concurrent_migrations", 1)),
-            ):
-                raise MigrationFailed("pool reservation capacity unavailable")
-            state.pool_slot_held = True
+        if self.pool_reservations is None or state.pool_slot_held:
             return
-        if self._pool_concurrency is None or state.pool_slot_held:
-            return
-        if not self._pool_concurrency.admit(state.plan.target_pool_id):
-            raise MigrationFailed(
-                f"Pool {state.plan.target_pool_id} at concurrency limit "
-                f"(CAPACITY_UNAVAILABLE)"
-            )
+        definition = self._pool_definition_provider(state.plan.target_pool_id) or {}
+        if not self.pool_reservations.reserve(
+            state.plan.target_pool_id,
+            state.plan.migration_id,
+            int(definition.get("max_concurrent_migrations", 1)),
+        ):
+            raise MigrationFailed("pool reservation capacity unavailable")
         state.pool_slot_held = True
 
     def _release_pool_slot(self):
@@ -848,11 +835,6 @@ class MigrationCoordinator:
                     state.plan.target_pool_id, state.plan.migration_id
                 )
             state.pool_slot_held = False
-            try:
-                if self._pool_concurrency is not None:
-                    self._pool_concurrency.release(state.plan.target_pool_id)
-            except Exception as exc:
-                logger.warning("Pool slot release failed: %s", exc)
 
     def _execute_provisioning(self):
         state = self._execution_state
@@ -1850,31 +1832,6 @@ class MigrationCoordinator:
                     self._backoff_or_deadline(plan, delay)
                 else:
                     self._sleep(delay)
-
-    def supersede_and_replan(self, planner: Any, reason: str, **overrides) -> Any:
-        """Replan path (S15/S16): successor plan for the live execution.
-
-        Marks the in-flight plan SUPERSEDED (safety-critical cleanup only —
-        a superseded target is never reused, §6.7) and returns the linked
-        successor. Executing the successor is the caller's decision (main
-        loop / Recovery Policy → Planner → Coordinator).
-        """
-        state = self._execution_state
-        if state is None or state.plan is None:
-            raise MigrationFailed("no live plan to supersede")
-        if state.fencing_confirmed or state.current_state in _POST_FENCE_STATES:
-            raise MigrationFailed("post-fence execution cannot be superseded")
-        successor = planner.create_successor_plan(state.plan, reason, **overrides)
-        self._handle_superseded(reason)
-        if state.current_state != MigrationState.SUPERSEDED:
-            raise MigrationFailed("superseded source was not safely resumed")
-        logger.info(
-            "plan %s superseded by %s (%s)",
-            state.plan.plan_id,
-            successor.plan_id,
-            reason,
-        )
-        return successor
 
     def _start_operation(self, step_name: str) -> str:
         from orchestrator.models_v2 import new_ulid_like

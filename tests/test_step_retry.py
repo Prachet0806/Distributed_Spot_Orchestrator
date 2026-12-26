@@ -473,7 +473,7 @@ def _plan_dd(planner):
     )
 
 
-def test_supersede_and_replan_marks_superseded_and_returns_successor():
+def test_supersession_marks_superseded_and_returns_successor():
     planner = MigrationPlanner()
     old = _plan_dd(planner)
     cleaned = []
@@ -494,9 +494,10 @@ def test_supersede_and_replan_marks_superseded_and_returns_successor():
         cleanup_executor=_Cleanup(),
     )
     coord = _seed(coord, old)
-    new = coord.supersede_and_replan(
-        planner, reason="emergency-preempts", workload_estimate=_est()
+    new = planner.create_successor_plan(
+        old, "emergency-preempts", workload_estimate=_est()
     )
+    coord._handle_superseded("emergency-preempts")
     assert new.supersedes_plan_id == old.plan_id
     assert coord._execution_state.current_state == MigrationState.SUPERSEDED
     assert cleaned == [True]  # safety-critical cleanup only (§6.7)

@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 
@@ -134,6 +135,12 @@ class LabServices:
 
     def close(self):
         if self.server is not None:
+            # Moto keeps its state in this process, not in the server, so the
+            # next LabServices here would find these tables already created.
+            request = urllib.request.Request(
+                self.environment["AWS_ENDPOINT_URL"] + "/moto-api/reset", method="POST"
+            )
+            urllib.request.urlopen(request, timeout=10).close()
             self.server.stop()
         else:
             for table_name in self.tables.values():

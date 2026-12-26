@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import yaml
 from orchestrator.risk_evidence import UNKNOWN_INTERRUPTION_RISK
@@ -36,7 +36,6 @@ class PlacementEligibility(str, Enum):
     INELIGIBLE_READINESS = "INELIGIBLE_READINESS"
     INELIGIBLE_UNKNOWN = "INELIGIBLE_UNKNOWN"
     INELIGIBLE_POOL_LIFECYCLE = "INELIGIBLE_POOL_LIFECYCLE"
-    INELIGIBLE_CONCURRENCY = "INELIGIBLE_CONCURRENCY"
 
 
 @dataclass
@@ -123,19 +122,16 @@ class PlacementEngine:
         migration_time_estimates: dict[str, float] | None = None,
         freshness: dict[str, float] | None = None,
         regime: str | None = None,
-        concurrency: Any | None = None,
     ) -> PlacementRecommendation:
         """Rank candidates. `regime` gates DEGRADED pools (emergency
-        excludes them); `concurrency` is a PoolConcurrencyTracker peeked
-        (never consumed) for per-pool headroom — exhausted pools yield
-        CAPACITY_UNAVAILABLE exclusion, not queueing.
+        excludes them).
         """
         now = utc_now()
         # Pre-normalize operational cost across ELIGIBLE candidates only.
         eligible_costs = []
         eligibility_cache: dict[str, PlacementEligibility] = {}
         for inp in inputs:
-            el = self._check_eligibility(inp, regime=regime, concurrency=concurrency)
+            el = self._check_eligibility(inp, regime=regime)
             eligibility_cache[inp.pool_id] = el
             if el == PlacementEligibility.ELIGIBLE:
                 eligible_costs.append(self._extract_cost(inp))
@@ -239,7 +235,6 @@ class PlacementEngine:
         self,
         inp: PlacementInput,
         regime: str | None = None,
-        concurrency: Any | None = None,
     ) -> PlacementEligibility:
         if inp.compatibility_status.value == "UNKNOWN":
             if self.policy.hard_constraints.get("reject_unknown", True):
@@ -259,12 +254,6 @@ class PlacementEngine:
             lifecycle_ok = False
         if not lifecycle_ok:
             return PlacementEligibility.INELIGIBLE_POOL_LIFECYCLE
-        if concurrency is not None:
-            try:
-                if not concurrency.would_admit(inp.pool_id):
-                    return PlacementEligibility.INELIGIBLE_CONCURRENCY
-            except Exception:
-                return PlacementEligibility.INELIGIBLE_CONCURRENCY
         return PlacementEligibility.ELIGIBLE
 
     def _extract_cost(self, inp: PlacementInput) -> float:

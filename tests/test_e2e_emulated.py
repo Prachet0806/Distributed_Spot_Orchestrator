@@ -35,7 +35,6 @@ from orchestrator.policy_engine import (
 from orchestrator.provisioner import EmulatedProvisioner
 from orchestrator.reconciliation_manager import (
     ReconciliationManager,
-    ReconciliationTrigger,
 )
 from orchestrator.transfer_manager import TransferManager
 from orchestrator.workload_estimator import (
@@ -287,10 +286,10 @@ def test_emulated_arbitrage_migration_end_to_end(tmp_path):
     history.enrich(plan.migration_id, {"actual_cost": 0.4, "outcome": "SUCCESS"})
     assert history.get(plan.migration_id)["actual_cost"] == 0.4
 
-    recon = ReconciliationManager(registry, None, _Cleanup(), plan_store=plan_store)
+    recon = ReconciliationManager(registry, None, plan_store=plan_store)
     leftovers = [
         f
-        for f in recon.reconcile(ReconciliationTrigger.PERIODIC_SWEEP)
+        for f in recon.reconcile()
         if f.job_id == "job-1" and f.migration_id == plan.migration_id
     ]
     assert leftovers == []

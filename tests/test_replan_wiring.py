@@ -413,13 +413,14 @@ def test_s16_live_supersede_with_regime_override(tmp_path):
     )
     coord._start_mono = coord._monotonic()
     deadline = datetime.now(timezone.utc) + timedelta(seconds=600)
-    successor = coord.supersede_and_replan(
-        planner,
+    successor = planner.create_successor_plan(
+        old,
         "emergency-preempts",
         workload_estimate=_est(),
         regime=MigrationRegime.EMERGENCY,
         absolute_deadline=deadline,
     )
+    coord._handle_superseded("emergency-preempts")
     assert successor.regime == MigrationRegime.EMERGENCY
     assert successor.supersedes_plan_id == old.plan_id
     assert coord._execution_state.current_state == MigrationState.SUPERSEDED

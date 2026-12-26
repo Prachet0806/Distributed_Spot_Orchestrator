@@ -24,9 +24,6 @@ placement_engine  # Track C3: target selection wiring
 history_store  # Track B1: HistoryStore reads
 pool_store  # Track B1: PoolRegistry reads
 health_server  # handle keeps the health server referenced
-evaluate_recovery  # Cost&Risk recovery path (component map)
-short_job_band  # ADR-007 band helper
-medium_band_net_benefit_ok  # ADR-007 band helper
 is_emergency_eligible  # emergency-lane readiness gate
 get_checkpoint  # checkpoint lookup seam
 IMDS_INSTANCE_ID_URL  # live IMDS identity path (D3 cutover)
@@ -35,10 +32,7 @@ record_step
 record_cleanup
 get_recent
 get_feedback_for_estimator
-get_feedback_for_risk_model
 register_default_consumer
-CleanupTask
-execute_cleanup_plan
 get_pool
 list_all  # pool registry reads (Track B1 wiring)
 update_version  # pool definition versioning
@@ -57,9 +51,7 @@ gc_candidates
 unlock
 put_pool
 has_processed
-get_finding
 list_findings
-resolve_finding
 to_v2_report
 to_v2_dag
 schedule_order
@@ -69,24 +61,14 @@ file_refusal
 make_controller_fence_hooks
 make_verify_handler
 make_fence_hooks
-supersede_and_replan
 is_emergency
 get_operation_status
 
-MANUAL
 TARGET_UNREACHABLE
 ORPHAN_RESOURCE
 REGISTRY_INFRA_MISMATCH
 MIGRATION_DANGLING
-TARGET_UNOWNED
-ORPHAN_CHECKPOINT
-NO_ACTION
 evidence_refs
-request_id
-action_type
-parameters
-requested_at
-authorized_by
 
 EmulatedWorkerTransport
 WorkerController
@@ -128,13 +110,6 @@ network_readiness
 storage_readiness
 runtime_ready
 duration_seconds
-MIGRATION_OWNED
-ORPHAN
-POST_FENCING
-IN_PROGRESS
-DEFERRED
-task_id
-cleanup_type
 CostComponent
 CURRENT_COMPUTE
 CANDIDATE_COMPUTE
@@ -171,7 +146,6 @@ checksum
 checksum_algorithm
 level_reached
 measurements
-pre_authorized
 rebalance_threshold
 max_recovery_time_ratio
 metadata
@@ -180,11 +154,6 @@ ACTIVE
 DEGRADED
 RETIRING
 RETIRED
-PoolConcurrencyTracker
-configure
-limit_for
-active_for
-slot
 PROVISIONING_COMPLETED
 CHECKPOINT_PERSISTED
 SOURCE_TERMINATED

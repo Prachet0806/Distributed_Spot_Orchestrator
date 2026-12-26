@@ -6,7 +6,7 @@ from enum import Enum
 
 from orchestrator.candidate_compatibility import CompatibilityAssessment
 from orchestrator.candidate_readiness import ReadinessAssessment
-from orchestrator.cost_risk_evaluator import CostAnalysis, RecoveryCostAnalysis
+from orchestrator.cost_risk_evaluator import CostAnalysis
 from orchestrator.recovery_feasibility import RecoveryFeasibility
 from orchestrator.risk_evidence import UNKNOWN_INTERRUPTION_RISK
 from orchestrator.workload_estimator import WorkloadEstimate
@@ -54,16 +54,11 @@ class ArbitragePolicyConfig:
                 "stateful": 0.40,
             }
 
-    @property
-    def effective_cooldown_seconds(self) -> float:
-        return self.cooldown_seconds
-
 
 @dataclass
 class ProactivePolicyConfig:
     risk_threshold: float = 0.7
     rebalance_threshold: float = 0.20
-    cooldown_hours: float = 1.0
 
 
 @dataclass
@@ -610,7 +605,6 @@ class PolicyEngine:
         compat_assessments: list[CompatibilityAssessment],
         ready_assessments: list[ReadinessAssessment],
         recovery_feasibility: RecoveryFeasibility | None = None,
-        recovery_cost: RecoveryCostAnalysis | None = None,
         checkpoint_durable: bool = False,
         job_context: dict = None,
         risk_context: dict = None,
