@@ -172,6 +172,58 @@ The original plan and any original terminal outcome remain immutable; a later
 operator resolution is recorded separately. Automatic arbitrary-phase replay
 is deliberately not claimed by this workflow.
 
+## Rollback
+
+Roll back the controller, the worker image and Terraform separately, and only
+the one that is faulty. **V2 has no earlier release yet.** Until it does, the
+fallback is steps 1–3, then cancel or finish the remaining jobs and stop.
+
+These steps come from reading the code. They have not been exercised; CP5
+requires an independent operator to do that.
+
+1. **Pause voluntary migrations.** Stop whatever publishes the risk evidence,
+   then move the `RISK_EVIDENCE_FILE` file away. The controller rereads it on
+   every pass, so no restart is needed. Interruption recovery keeps working.
+   Do not restart without `--migrate` as a pause: that mode only observes, so
+   jobs lose interruption recovery, completion and cleanup.
+2. **Wait for migrations to finish.** This lists jobs still migrating. Repeat
+   it for `RECOVERY_REQUIRED` and `RECONCILIATION_REQUIRED`, and settle those
+   as described in [operator recovery](#quarantine-and-operator-recovery):
+
+   ```bash
+   aws dynamodb query --table-name spot_arbitrage_registry --index-name StateIndex \
+     --key-condition-expression '#s = :s' --expression-attribute-names '{"#s":"state"}' \
+     --expression-attribute-values '{":s":{"S":"MIGRATING"}}' \
+     --query 'Items[].job_id.S' --output text
+   ```
+
+3. **Stop the controller with Ctrl+C (SIGINT)** and let it exit. It finishes
+   running steps and releases its lease. SIGTERM skips both; the next
+   controller then waits for the 45-second lease and its clock allowance to run
+   out, and settles what was in flight. Workers keep running, but nobody acts
+   on interruption notices meanwhile, so keep this gap short.
+4. **Restore the faulty part:**
+   - *Controller:* check out the previous release tag, install its
+     `requirements.txt`, and restore its `config/runtime.yaml`,
+     `config/v2_baseline.yaml` and `config/placement_policy.yaml` together. A
+     published baseline or placement version cannot be changed. Startup fails if
+     the values differ under the same version.
+   - *Worker image:* restore the previous `config/pools.json`. It is published as
+     a new, higher pool version. A pool that only the newer file had stays
+     active in the registry, so keep it in the file with
+     `"lifecycle": "RETIRING"`. Running jobs keep the runtime they started
+     with, so keep both images until those jobs end. Never replace
+     `/opt/spot-worker-control` on a running worker.
+   - *Terraform:* see [undoing a Terraform change](../infra/aws/README.md#undoing-a-change).
+5. **Start the controller** with the same options, including `--migrate`. Check
+   that `/ready` returns 200, that no job is in the three states above, and that
+   the health report shows no `leaked_instances`.
+6. **Restore the risk evidence** with fresh observations, not old timestamps.
+
+Do not roll back past a release that changes a stored format (the job contract,
+checkpoint manifest or step result). Older code rejects formats it does not
+know. Never edit epochs, receipts or the lease table to force a rollback.
+
 ## Health, cleanup and limits
 
 `/live` is process liveness. `/health` and `/ready` return 503 until the controller

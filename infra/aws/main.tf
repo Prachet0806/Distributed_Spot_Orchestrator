@@ -1,3 +1,8 @@
+terraform {
+  required_version = ">= 1.11" # state locking in S3
+  backend "s3" {}              # settings: backend.hcl, see README "Remote state"
+}
+
 provider "aws" {
   region = var.target_region
 }

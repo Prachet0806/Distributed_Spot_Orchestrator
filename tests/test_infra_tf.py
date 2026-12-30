@@ -70,3 +70,10 @@ def test_kms_and_s3_hardening_present():
     assert "aws_kms_key.checkpoint_key.arn" in main
     assert "abort_incomplete_multipart_upload" in main
     assert "aws_s3_bucket_public_access_block" in main
+
+
+def test_remote_state_is_encrypted_locked_and_local_settings_ignored():
+    assert 'backend "s3"' in _read("main.tf")
+    example = re.sub(r"\s+", "", _read("backend.hcl.example"))
+    assert "encrypt=true" in example and "use_lockfile=true" in example
+    assert "backend.hcl" in Path(".gitignore").read_text().splitlines()

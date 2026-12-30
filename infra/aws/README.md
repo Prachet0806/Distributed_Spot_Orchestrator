@@ -7,7 +7,7 @@ This directory contains the V2 Terraform configuration for worker IAM roles, Dyn
 ## Prerequisites
 
 1. **AWS CLI configured** with appropriate credentials
-2. **Terraform installed** (>= 1.0)
+2. **Terraform installed** (>= 1.11, for state locking in S3)
 3. **EC2 Key Pair** created in every candidate region (one key name shared across regions)
 4. **A worker security group** in every candidate region that allows SSH (port 22) only from the controller. Terraform does not create it
 
@@ -25,9 +25,9 @@ This directory contains the V2 Terraform configuration for worker IAM roles, Dyn
    # kms_key_arn filled from outputs after first apply
    ```
 
-3. **Initialize, review, apply (dev account first):**
+3. **Set up [remote state](#remote-state), then initialize, review, apply (dev account first):**
    ```bash
-   terraform init
+   terraform init -backend-config=backend.hcl
    terraform validate
    terraform plan
    terraform apply
@@ -43,9 +43,49 @@ This directory contains the V2 Terraform configuration for worker IAM roles, Dyn
    python -m pytest tests/test_infra_tf.py -v
    ```
 
+## Remote state
+
+State is kept in a private, versioned S3 bucket, separate from everything
+Terraform manages here. Terraform cannot create the bucket that holds its own
+state, so create it once per account:
+
+```bash
+BUCKET=<globally-unique-name>
+aws s3api create-bucket --bucket "$BUCKET" --region us-east-1
+aws s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration \
+  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
+aws s3api put-bucket-policy --bucket "$BUCKET" --policy '{"Version":"2012-10-17","Statement":[{"Sid":"DenyInsecureTransport","Effect":"Deny","Principal":"*","Action":"s3:*","Resource":["arn:aws:s3:::'"$BUCKET"'","arn:aws:s3:::'"$BUCKET"'/*"],"Condition":{"Bool":{"aws:SecureTransport":"false"}}}]}'
+cp backend.hcl.example backend.hcl   # then set the bucket name
+```
+
+Outside `us-east-1`, add
+`--create-bucket-configuration LocationConstraint=<region>` to the first
+command. State can contain sensitive values, so give access only to the people
+who run Terraform.
+
+A lock file in the bucket stops two people applying at once. If a crashed run
+leaves it behind, confirm nobody is applying, then use
+`terraform force-unlock <LOCK_ID>`. For checks that need no account, use
+`terraform init -backend=false`.
+
+These steps were tried against local Moto, including a refused second lock.
+They have not been run against AWS.
+
+## Undoing a change
+
+1. Revert the commit and run `terraform plan`. Do not edit state by hand.
+2. **Stop if the plan destroys or replaces a DynamoDB table, a bucket or a KMS
+   key.** Nothing in this configuration blocks that, and those hold the job
+   state and checkpoints. Without its KMS key, the data cannot be read.
+3. Apply only the reviewed plan.
+4. If the state itself is damaged, restore an earlier version of the state
+   object from the bucket, then run `terraform plan` before anything else.
+
 ## Files
 
-- `main.tf` - S3 checkpoint bucket (hardened)
+- `main.tf` - State backend and S3 checkpoint bucket (hardened)
+- `backend.hcl.example` - Example state backend settings; copy to `backend.hcl`, which is not committed
 - `iam.tf` - Worker/instance roles (checkpoint bucket + KMS decrypt scope)
 - `dynamodb.tf` - 11 V2 state tables with point-in-time recovery, including the event ledger for dispatcher deduplication and pending Spot notices
 - `kms.tf` - Separate customer-managed keys for S3 checkpoints and DynamoDB state

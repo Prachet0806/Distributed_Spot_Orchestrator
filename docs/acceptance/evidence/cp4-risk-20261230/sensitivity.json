@@ -1,0 +1,101 @@
+{
+  "aws": "NOT_RUN",
+  "baseline_version": "v2.1",
+  "savings_threshold": 0.12,
+  "hourly_interruption_probability": 0.0003450256861913248,
+  "source_price": 0.02,
+  "scenario": {
+    "checkpoint_size_bytes": 67108864,
+    "checkpoint_duration_seconds": 4,
+    "persist_duration_seconds": 7,
+    "activation_duration_seconds": 14,
+    "provision_duration_seconds": 120,
+    "upload_transfer_cost_per_gb": 0.02,
+    "download_transfer_cost_per_gb": 0.0,
+    "storage_duration_seconds": 108000
+  },
+  "cost_model": {
+    "assumed_transfer_bytes_per_second": 62500000,
+    "interruption_loss_seconds": 1800,
+    "migration_failure_rate": 0.05,
+    "min_failure_rate_samples": 20,
+    "price_stability_window_seconds": 86400
+  },
+  "required_discount": {
+    "baseline": {
+      "1h": 0.2445,
+      "4h": 0.1561,
+      "24h": 0.1313
+    },
+    "interruption_rate_x0.5": {
+      "1h": 0.2445,
+      "4h": 0.1561,
+      "24h": 0.1313
+    },
+    "interruption_rate_x2": {
+      "1h": 0.2445,
+      "4h": 0.1561,
+      "24h": 0.1313
+    },
+    "interruption_rate_5pct_hourly": {
+      "1h": 0.2411,
+      "4h": 0.1553,
+      "24h": 0.1312
+    },
+    "target_5pct_hourly_source_unchanged": {
+      "1h": 0.2621,
+      "4h": 0.1749,
+      "24h": 0.1438
+    },
+    "interruption_loss_seconds=900": {
+      "1h": 0.2445,
+      "4h": 0.1561,
+      "24h": 0.1313
+    },
+    "interruption_loss_seconds=3600": {
+      "1h": 0.2445,
+      "4h": 0.1561,
+      "24h": 0.1313
+    },
+    "interruption_loss_seconds=7200": {
+      "1h": 0.2444,
+      "4h": 0.1561,
+      "24h": 0.1313
+    },
+    "migration_failure_rate=0.0": {
+      "1h": 0.2328,
+      "4h": 0.1484,
+      "24h": 0.1247
+    },
+    "migration_failure_rate=0.1": {
+      "1h": 0.2575,
+      "4h": 0.1646,
+      "24h": 0.1386
+    },
+    "migration_failure_rate=0.2": {
+      "1h": 0.288,
+      "4h": 0.185,
+      "24h": 0.1558
+    },
+    "assumed_transfer_bytes_per_second=6250000": {
+      "1h": 0.2515,
+      "4h": 0.158,
+      "24h": 0.1316
+    },
+    "assumed_transfer_bytes_per_second=125000000": {
+      "1h": 0.2441,
+      "4h": 0.156,
+      "24h": 0.1313
+    },
+    "price_stability_window_seconds=3600": {
+      "1h": 0.2445,
+      "4h": 0.5997,
+      "24h": null
+    },
+    "price_stability_window_seconds=None": {
+      "1h": 0.2445,
+      "4h": 0.1561,
+      "24h": 0.1313
+    }
+  }
+}

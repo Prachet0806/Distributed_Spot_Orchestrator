@@ -17,6 +17,7 @@
 
 - [MVP and product roadmap](mvp-and-product-roadmap.md)
 - [MVP completion score and checkpoints](mvp-completion-checkpoints.md)
+- [V2 release record](release-record.md) — scope, exclusions and open sign-offs.
 - [CP1–CP3 native local acceptance](cp1-cp3-local-acceptance.md)
 - [P1/P2 remediation ledger](p1-p2-remediation.md)
 - [Audit remediation plan and evidence](medium-low-risk-remediation-plan.md)

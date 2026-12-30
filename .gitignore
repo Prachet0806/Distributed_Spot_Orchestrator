@@ -30,6 +30,7 @@ orchestrator.log
 *.tfstate.*
 terraform.tfvars
 *.tfvars.backup
+backend.hcl
 
 # AWS
 ./.aws/

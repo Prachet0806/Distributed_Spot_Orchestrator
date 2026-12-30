@@ -18,5 +18,7 @@ here and update the tracker link rather than editing these files.
 | `cp4-current-20261210/` | CP4 payback rule, light profile | 25-pair report (`payback-20261211/light-80s/benchmark.json`) |
 | `cp4-long-20261221/` | CP4 payback rule, 64 MiB at 8,000 ticks | Passing 25-pair report and the failed first attempt |
 | `cp4-dispatch-20261223/` | CP4 native ten-job dispatch | Passing ten-round report |
+| `cp4-cpu-20261230/` | CP4 payback rule, CPU-heavy at 3,000 ticks | Passing 25-pair report |
+| `cp4-risk-20261230/` | Risk-assumption sensitivity on the ADR-026 model | Output of `scripts/risk_sensitivity.py`; no `lab-results/` copy |
 | `v2-stabilization-20261207/` | V2 stabilization at `f45aec4` | Non-root suite, service lab, Terraform/Checkov and dispatch summary |
 | `v2-s16-20261207/` | S16 regression run | Summary |

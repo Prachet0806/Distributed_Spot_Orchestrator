@@ -52,9 +52,8 @@ changed. Everything else keeps its 2026-12-05 status.
 - **L1 — partly done.** There are no remaining `datetime.utcnow()` calls in
   `orchestrator/` or `worker/`. The naive-timestamp migration and
   round-trip tests have not been rechecked.
-- **L6 — open.** `orchestrator/__init__.py` still imports `ValidationLevel`,
-  `ValidationReport`, `ValidationResult`, `GetCandidateReadinessQuery`,
-  `GetOperationStatusQuery` and `Query` more than once.
+- **L6 — done, rechecked 2026-12-30.** `orchestrator/__init__.py` no longer
+  imports any name twice.
 
 ## Audit follow-up findings and release checks
 
@@ -232,8 +231,10 @@ remains in CP4/CP5; original audit coverage figures are baseline-only.
 ### M7 — Terraform CI, state, and committed runtime values
 
 The CI format check is now recursive and includes Checkov. The committed
-runtime bucket is the local-emulation placeholder. A private remote-state
-backend and disposable-account plan/apply/teardown evidence remain open.
+runtime bucket is the local-emulation placeholder. An encrypted, locked S3
+state backend and its bootstrap steps are defined in the
+[Terraform guide](../infra/aws/README.md#remote-state) and were tried against
+local Moto only. Disposable-account plan/apply/teardown evidence remains open.
 
 - Keep the recursive format, validate and Checkov CI checks; add pinned
   Terraform linting if required by the release policy.

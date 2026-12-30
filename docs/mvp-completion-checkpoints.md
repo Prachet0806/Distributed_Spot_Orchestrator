@@ -1,6 +1,6 @@
 # MVP completion score and checkpoints
 
-Progress score assessed 2026-12-01. CP4 evidence updated 2026-12-22. The scope
+Progress score assessed 2026-12-01. CP4 evidence updated 2026-12-30. The scope
 is the bounded, operator-managed CPU batch MVP in
 [the delivery roadmap](mvp-and-product-roadmap.md). This is an engineering
 estimate of acceptance completion, not a line-of-code or elapsed-effort measure.
@@ -338,14 +338,13 @@ the other 80 jobs completed. The code was the uncommitted V2 working tree on
 top of `8ba2b5e`. SQS and DynamoDB were loopback Moto; no AWS was used.
 [Dispatch report](acceptance/evidence/cp4-dispatch-20261223/native-dispatch/ten-rounds/dispatch.json)
 
-### CP4 payback matrix, 2026-12-11 and 2026-12-21
+### CP4 payback matrix, 2026-12-11 to 2026-12-30
 
-**The payback criterion passes for the light and 64 MiB profiles. CP4 stays
-open and the estimate stays at 80%.** The CPU-heavy profile has not been rerun
-under the payback rule, and the 24-hour soak is still to do. The native ten-job
-dispatch passed on 2026-12-23 (above).
+**The payback criterion passes for the light, 64 MiB and CPU-heavy profiles.
+CP4 stays open and the estimate stays at 80%,** because the 24-hour soak is
+still to do. The native ten-job dispatch passed on 2026-12-23 (above).
 
-Both runs used the same Ubuntu QEMU guest on kernel `5.15.0-203-generic` with
+All three runs used the same Ubuntu QEMU guest on kernel `5.15.0-203-generic` with
 CRIU 4.2, the hardened worker profile, loopback Moto and the tar checkpoint
 fetch. Each pair's cost is predicted only from earlier pairs (ADR-027): the
 median x 1.5 below 20 pairs, the P95 from 20 on. The first five pairs are
@@ -355,6 +354,15 @@ warm-up and are not judged.
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Light | 3,000 | 25 | 20 / 0 | 20 of 20 | 79–87 s | −0.5 / 6.1 / 8.6 | 10.6% | 7.5% / 9.8% |
 | 64 MiB retained resident state | 8,000 | 25 | 20 / 0 | 20 of 20 | 215–270 s | −17.1 / 14.5 / 32.0 | 11.6% | 6.5% / 11.5% |
+| CPU-heavy | 3,000 | 25 | 20 / 0 | 20 of 20 | 104–120 s | −7.5 / 5.3 / 11.4 | 11.0% | 5.0% / 8.7% |
+
+The CPU-heavy run used commit `7d5b9b6`. Its first attempt, one pair on
+22 December, used older code and was set aside without being judged. Between
+pairs 2 and 4 the lab PC was in Modern Standby for 13 minutes; the run
+continued and those are warm-up pairs. The no-migration runs varied more
+(standard deviation 4.5 s) than the migration step itself (1.5 s), so single
+pairs, including negative added times, are mostly host noise.
+[CPU-heavy report](acceptance/evidence/cp4-cpu-20261230/payback-cpu/cpu-heavy-3000/benchmark.json)
 
 The light run was recorded on 11 December, before the small-sample rule
 replaced the P95 of five pairs. Judged again with the current rule from the
@@ -387,6 +395,53 @@ The benchmark can resume a stopped run (`--resume`, driven by
 run on a pair that failed, and refuses to mix code, kernel or CRIU builds.
 The 64 MiB run finished in one sitting.
 
+### CP4 risk-input assumptions, 2026-12-30
+
+These inputs are **assumptions, not calibrated values**. No real interruption
+or live migration has been observed; CP6 replaces them with measurements. The
+values are in `config/v2_baseline.yaml` (`v2.1`) and the model is
+[ADR-026](adr/ADR-026-migration-cost-model.md).
+
+| Input | Value | Basis |
+|---|---|---|
+| Interruption rate | Supplied by the operator, hourly | No default. The table below uses 22% a month (0.035% an hour), the highest Advisor figure for the configured pools |
+| Loss per interruption | 30 min | Judgment |
+| Migration failure rate | 5% until 20 outcomes exist | Judgment. The recorded lab runs are too controlled to replace it |
+| Transfer speed | 500 Mbit/s per leg | Judgment |
+| Price gap lasts | 24 h | Judgment |
+
+`scripts/risk_sensitivity.py` runs the real cost model and reports the smallest
+target-price discount that still meets the 12% savings threshold. The scenario
+is synthetic: a 64 MiB checkpoint, $0.02/h source and 120 s of provisioning.
+
+| Changed input | 1 h left | 4 h left | 24 h left |
+|---|---:|---:|---:|
+| None | 24.5% | 15.6% | 13.1% |
+| Interruption rate ×0.5 or ×2 | 24.5% | 15.6% | 13.1% |
+| 5% an hour on the target only | 26.2% | 17.5% | 14.4% |
+| Loss per interruption 2 h | 24.4% | 15.6% | 13.1% |
+| Failure rate 0% | 23.3% | 14.8% | 12.5% |
+| Failure rate 20% | 28.8% | 18.5% | 15.6% |
+| Transfer 50 Mbit/s | 25.2% | 15.8% | 13.2% |
+| Price gap lasts only 1 h | 24.5% | 60.0% | never |
+
+- **How long a price gap lasts matters most.** If gaps close within an hour,
+  long jobs approved under the 24 h assumption would save much less than
+  predicted, often below the 12% threshold. Measure this first in CP6.
+- **The failure rate comes second.** At 20% instead of 5%, a move needs
+  2.5–4.4 points more discount.
+- **The interruption rate barely matters** at Advisor levels when source and
+  target are alike. It matters when the target is much riskier than the source.
+- Real transfer speed matters more for checkpoints much larger than 64 MiB.
+
+**When the risk feed is missing or older than 300 seconds,** voluntary moves
+stop and the favorable-observation count resets. Confirmed interruptions still
+recover. See [risk evidence](operating-the-pilot.md#risk-evidence).
+
+This replaces the savings figures in the 7 December Advisor replay, which used
+the cost model before ADR-026. The Advisor data in that replay is unchanged.
+[Sensitivity output](acceptance/evidence/cp4-risk-20261230/sensitivity.json)
+
 ## Remaining effort and release rule
 
 - Pre-AWS (CP4–CP5): approximately **3–6 focused engineer-days**, plus **24h local soak**.
@@ -396,8 +451,9 @@ The 64 MiB run finished in one sitting.
   billing visibility, before access delays or unexpected defects.
 
 These ranges are judgment-based. The remaining local uncertainties are
-representative performance/endurance, calibrated risk inputs and independent
-operator handoff. Expanding the qualified workload/runtime matrix adds work.
+endurance and independent operator handoff. What the release leaves out, and
+what must be filled in before the freeze, is in the
+[release record](release-record.md). Expanding the qualified workload/runtime matrix adds work.
 These estimates supersede the pre-CP1–CP3 remaining-effort estimate.
 
 **85% means ready to begin final AWS acceptance, not ready to release.**

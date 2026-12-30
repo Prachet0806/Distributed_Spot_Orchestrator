@@ -1,0 +1,6 @@
+# Copy to backend.hcl and set the bucket. See README "Remote state".
+bucket       = "REPLACE-WITH-YOUR-STATE-BUCKET"
+key          = "spot-orchestrator/v2/terraform.tfstate"
+region       = "us-east-1"
+encrypt      = true
+use_lockfile = true
