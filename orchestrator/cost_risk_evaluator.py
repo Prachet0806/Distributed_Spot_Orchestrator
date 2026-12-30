@@ -194,6 +194,11 @@ class CostRiskEvaluator:
 
         cutover_seconds: measured P95 time the job makes no progress
         (ADR-027). When given it replaces the per-step duration guesses."""
+        # First statement: locals() holds only the arguments here. Recording
+        # them with the model settings lets the decision be recomputed later.
+        arguments = {
+            k: v for k, v in locals().items() if k not in ("self", "workload_estimate")
+        }
         remaining_hours = horizon_seconds(workload_estimate) / 3600
         size_bytes = checkpoint_size_bytes or 0
         checkpoint_size_gb = size_bytes / GB
@@ -309,4 +314,5 @@ class CostRiskEvaluator:
             evaluated_at=datetime.now(timezone.utc),
             estimator_version=workload_estimate.estimator_version,
             risk_model_version=self.risk_model_version,
+            input_evidence={"evaluator_arguments": arguments, "cost_model": dict(vars(self))},
         )

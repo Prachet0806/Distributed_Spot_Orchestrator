@@ -917,6 +917,60 @@ def test_production_iteration_routes_notices_and_records_canonical_plan(scenario
     assert record.cost_analysis["input_evidence"]["target_region"] == "us-east-1"
     assert record.cost_analysis["input_evidence"]["upload_transfer_cost_per_gb"] == 0.02
     assert record.cost_analysis["input_evidence"]["download_transfer_cost_per_gb"] == 0.0
+    if plan.regime == MigrationRegime.ARBITRAGE:
+        assert_decision_replays_from_history(record)
+
+
+def assert_decision_replays_from_history(record):
+    """The stored record alone must reproduce the savings and the decision."""
+    from dataclasses import asdict
+
+    from orchestrator.cost_risk_evaluator import CostRiskEvaluator
+    from orchestrator.policy_engine import ArbitragePolicy, ArbitragePolicyConfig
+    from orchestrator.workload_estimator import WorkloadEstimate
+    from storage.history_store import HistoryStore
+
+    store = HistoryStore()
+    store.save(record)
+    saved = json.loads(json.dumps(store.get(record.migration_id)))
+    costs, evidence = saved["cost_analysis"], saved["cost_analysis"]["input_evidence"]
+    estimate = WorkloadEstimate(**evidence["workload_estimate"])
+    for name in ("estimated_at", "observed_at", "expected_completion_at"):
+        if getattr(estimate, name):
+            setattr(estimate, name, datetime.fromisoformat(getattr(estimate, name)))
+    evaluator = CostRiskEvaluator(**evidence["cost_model"])
+    inputs = dict(evidence["policy"])
+    policy = ArbitragePolicy(ArbitragePolicyConfig(**inputs.pop("config")))
+    job_context = {"workload_type": inputs.pop("workload_type")}
+    pool = saved["target_candidate_id"]
+    # Only compatible, ready pools are ever recorded as targets.
+    compatible = SimpleNamespace(value="COMPATIBLE")
+    compat = SimpleNamespace(
+        pool_id=pool, status=compatible, dimensions=[SimpleNamespace(status=compatible)]
+    )
+    ready = SimpleNamespace(pool_id=pool, status=SimpleNamespace(value="READY"))
+
+    def replay(**changes):
+        arguments = {**evidence["evaluator_arguments"], **changes}
+        stay = evaluator.evaluate_stay(
+            arguments["current_price_per_hour"], estimate, arguments["stay_interruption_risk"]
+        )
+        candidate = evaluator.evaluate_candidate(workload_estimate=estimate, **arguments)
+        candidate.target_pool_id = pool
+        return candidate, policy.decide(
+            stay, [candidate], estimate, [compat], [ready], job_context, **inputs
+        )
+
+    candidate, decision = replay()
+    for name, value in asdict(candidate.cost_breakdown).items():
+        assert value == pytest.approx(costs[name]), name
+    for name in ("decision", "reason", "confidence"):
+        assert getattr(decision, name) == saved["policy_decision"][name]
+    # The replay must depend on the recorded inputs: no price gap, no move.
+    same_price = evidence["evaluator_arguments"]["current_price_per_hour"]
+    unprofitable, refused = replay(candidate_price_per_hour=same_price)
+    assert unprofitable.cost_breakdown.expected_savings < costs["expected_savings"]
+    assert refused.decision.value == "STAY"
 
 
 def test_fixture_progress_reaches_running_job_registry(tmp_path, monkeypatch):

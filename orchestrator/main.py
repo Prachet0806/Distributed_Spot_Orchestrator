@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+from dataclasses import asdict
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
@@ -1511,7 +1512,9 @@ def _run_job_iteration(context, job, prices, now, price_sample):
             **pricing_inputs,
         )
         ca.input_evidence = {
+            **ca.input_evidence,
             **pricing_evidence,
+            "workload_estimate": asdict(workload_estimate),
             "source_region": current_region, "target_region": target_region,
             "checkpoint_size_bytes": workload_estimate.checkpoint_size_estimate_bytes,
             "target_risk_source": target_price.get("risk_source"),
@@ -1773,6 +1776,14 @@ def _decide_migration(
                     decision.target_candidate_id = _rk
                     break
     else:
+        if regime == MigrationRegime.ARBITRAGE:
+            for analysis in candidate_analyses:
+                analysis.input_evidence["policy"] = {
+                    "config": asdict(policy.arbitrage.config),
+                    "workload_type": workload_type,
+                    "favorable_observations": favorable_streaks.get(job_id, 0),
+                    "cooldown_remaining_seconds": _cooldown_left,
+                }
         decision = policy.decide(
             regime,
             stay_analysis,
